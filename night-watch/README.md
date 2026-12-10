@@ -16,22 +16,48 @@ decision for each one. It runs the bank's fraud rules, which arrive as spoken En
 | Balances, holds, hold capacity per Dhaka hour, freezes, analyst verdicts, INTERNAL credits | done, tested |
 | All built-in facts and all 40+ features of the keyword table | done, tested |
 | Rule evaluator (operators, missing values, strict types, NFC + case folding) | done, tested |
-| English → rule compiler: **rule-based, no AI** (`app/compiler/rulebased.py`); LLM only as an optional fallback | done; 89/89 corpus texts, Night 0 40/40 with no key and no seed cache |
+| English → rule compiler, step 1: **rule-based parser, no AI** (`app/compiler/rulebased.py`) | done: all 229 test texts; Night 0 40/40 with no key and no seed cache; 83–84% on unseen wording (first try) |
+| English → rule compiler, step 2: LLM fallback for texts the parser refuses | done: 20/20 corpus via OpenRouter `deepseek/deepseek-v4.1-flash-1017`; used only if `OPENAI_API_KEY` is set |
 | Night 0 replay | 40/40 checks, also with 25 nights running at once |
+
+## Tech stack, AI tools and credits
+
+*(Required by the rulebook, §3.1 and §4.1.)*
+
+* **Language and runtime:** Python 3.12, one asyncio process; all state in memory (no database).
+* **Libraries (open source):**
+  * [Starlette](https://www.starlette.io/) (BSD-3): HTTP framework.
+  * [uvicorn](https://www.uvicorn.org/) (BSD-3): server.
+  * [httpx](https://www.python-httpx.org/) (BSD-3): calls to the LLM API.
+  * [pytest](https://pytest.org/) (MIT): tests.
+* **AI in the running service:** English rule texts are translated first by a hand-written, rule-based parser
+  (`app/compiler/rulebased.py`, no AI). Only a text the parser refuses goes to **DeepSeek V4.1 Flash**
+  (`deepseek/deepseek-v4.1-flash-1017`) through **OpenRouter**, an OpenAI-compatible chat API, and only when
+  `OPENAI_API_KEY` is set. The LLM translates the *condition* only. Code reads the outcome words, checks the
+  LLM's output, and does everything else: ordering, balances, features, decisions.
+* **AI coding assistant:** **Claude Code** (Anthropic), used to write code, tests and documentation.
+  *Team: add any other assistants you used.*
+* **Contest material:** the worked examples in `app/compiler/prompt.py` and the translations in
+  `rule_cache.seed.json` are the practice-night (Night 0) rules and the compiled forms given in the organisers'
+  *Night Watch Rule Language* document §1.7. Hidden nights use other rule texts, so these only serve as examples
+  and test fixtures.
+* **Deployed commit:** `<fill in the commit hash of the deployed version>`
 
 ## Run locally
 
 ```bash
 uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements-dev.txt
-export OPENAI_API_KEY=sk-...            # without it, only texts already in rule_cache.seed.json compile
+# settings go in night-watch/.env (gitignored), or in real environment variables:
+#   OPENAI_BASE_URL=https://openrouter.ai/api/v1  OPENAI_MODEL=deepseek/deepseek-v4.1-flash-1017  OPENAI_API_KEY=sk-or-...
+# without a key, the rule-based parser translates everything it can; texts it refuses never match
 .venv/bin/python -m uvicorn app.main:app --port 8000 --workers 1
 ```
 
 ## Test
 
 ```bash
-.venv/bin/python -m pytest -q tests                                                  # 26 unit/integration tests
-python3 -I scripts/replay_night.py ../Night_Watch_Night_0.json --url http://127.0.0.1:8000 -v
+.venv/bin/python -m pytest -q tests                                                  # 27 unit/integration tests
+python3 -I scripts/replay_night.py ../problems/Night_Watch_Night_0.json --url http://127.0.0.1:8000 -v
 OPENAI_API_KEY=sk-... .venv/bin/python scripts/compile_check.py --repeat 3           # LLM translation accuracy
 OPENAI_API_KEY=sk-... .venv/bin/python scripts/compile_check.py --text "If the amount is ..."
 ```
@@ -72,11 +98,13 @@ rule_cache.seed.json verified translations (exact text -> rule), loaded at start
 
 ## 🔴 Needs a human (in priority order)
 
-1. **No API key is needed.** If you add one anyway, the LLM is used only for texts the rule-based compiler
-   can't parse.
-2. **Try new phrasings.** Run `stress/probe.py "<text>"` on any wording you can think of, and add the wrong
-   ones to `stress/hard_corpus.py` with the expected rule. Facts & features (18) plus Rule engine (14) depend on
-   the translations.
+1. **API key: optional.** The rule-based parser translates first; the LLM is called only for a text the parser
+   refuses, and only if `OPENAI_API_KEY` is set. If you keep the key on the host: OpenRouter +
+   `deepseek/deepseek-v4.1-flash-1017`, 20/20 correct. **Top up the OpenRouter balance** (about $0.15 left; a
+   low balance causes `402` errors), keep it working until **14 Dec, 10 PM**, and don't rotate the key before then.
+2. **Try new phrasings.** Run `stress/probe.py "<text>"` on any wording you can think of, and add wrong ones to
+   `stress/hard_corpus.py` (parser) or `tests/rule_corpus.py` (both) with the expected rule. Facts & features
+   (18) plus Rule engine (14) depend on the translations.
 3. **Spec gap: several matched rules** (`app/rules.py`, `DECISION_MODE` / `REASONS_MODE`). The documents
    don't say how two non-stop matches with different decisions combine. The current default is that the most
    severe decision wins (DECLINE > HOLD > APPROVE), and reason codes come from all matched rules, in evaluation
@@ -86,12 +114,17 @@ rule_cache.seed.json verified translations (exact text -> rule), loaded at start
    * a public HTTPS URL;
    * **one** instance and **one** worker (state is in memory);
    * **never sleeps** (a free tier that spins down after inactivity will time out mid-evaluation);
-   * up for 48 h.
+   * up and **unchanged until 14 Dec, 10 PM** (rulebook §3.1: any change after the deadline sets the score to zero).
+   * not a localhost link or an expiring tunnel.
 
    The Dockerfile works on Render (paid Starter), Railway, Fly.io (`min_machines_running = 1`), or a small VPS.
    After deploying, run `replay_night.py` against the public URL.
-5. **Submission** before 10:00 PM: base URL, GitHub repo (public or shared with the organizers), explanation video.
-   Read the *Participant Guidelines* PDF (not in this folder) for rules on AI APIs and repo access.
+5. **Submission** before 10:00 PM, by the team leader:
+   * the public HTTPS base URL;
+   * the GitHub repo link and the **commit hash of the deployed version**;
+   * the explanation video, if the form asks for it.
+
+   Keep the repo private until 22:00, then make it public or share it with the organisers.
 
 ## 🟡 Judgement calls already made (review if time allows)
 

@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests"), str(ROOT / "scripts"), str(ROOT / "stress")]
 
 from app.compiler.compile import RuleCompiler, lint, normalize_condition, parse_outcome  # noqa: E402
-from compile_check import canon_rule  # noqa: E402
+from rule_canon import canon_rule  # noqa: E402
 from hard_corpus import HARD  # noqa: E402
 from rule_corpus import CORPUS  # noqa: E402
 

@@ -240,3 +240,35 @@ def test_parallel_nights_are_isolated():
             ra, rb = await asyncio.gather(send(c, a.transfer(1, 70000)), send(c, b.transfer(1, 20000)))
             assert ra[1]["balance_after"] == 30000 and rb[1]["balance_after"] == 80000
     run(go())
+
+
+def test_rule_that_fails_to_compile_is_used_once_it_compiles_late():
+    from app.main import COMPILER
+
+    text = "If the amount is 777 Taka or more, decline it as mule activity and keep checking the rest."
+    calls = {"n": 0}
+    real = COMPILER.compile_text
+
+    async def flaky(t, deadline):
+        if t == text:
+            calls["n"] += 1
+            if calls["n"] <= 2:  # the prefetch and the first compile both fail, like an API outage
+                raise RuntimeError("provider down")
+            register(text, {"when": {"fact": "event.amount", "op": "gte", "value": 777},
+                            "decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": False, "stop": False})
+        return await real(t, deadline)
+
+    async def go():
+        COMPILER.compile_text = flaky
+        try:
+            n = Night(rules=[("R-L", 10, True, text)])
+            async with client() as c:
+                await send(c, n.start())
+                _, b = await send(c, n.transfer(1, 1000))
+                assert b["decision"] == "APPROVE"          # during the outage: fallback never matches
+                await asyncio.sleep(1.3)                    # first background retry after 1 s
+                _, b = await send(c, n.transfer(2, 1000))
+                assert b["decision"] == "DECLINE" and b["matched_rules"] == ["R-L"]
+        finally:
+            COMPILER.compile_text = real
+    run(go())

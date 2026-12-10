@@ -5,7 +5,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "stress"), str(ROOT / "scripts"), str(ROOT / "tests")]
-from compile_check import canon_rule  # noqa: E402
+from rule_canon import canon_rule  # noqa: E402
 
 from app.compiler.compile import RuleCompiler  # noqa: E402
 from app.compiler.rulebased import compile_when  # noqa: E402
