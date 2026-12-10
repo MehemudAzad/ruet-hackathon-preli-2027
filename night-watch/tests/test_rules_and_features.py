@@ -199,3 +199,18 @@ def test_corpus_outcome_parser_and_lint_have_no_false_alarms():
             assert out.get(k, expected[k]) == expected[k], (k, text)
         assert {"decision", "reason", "stop"} <= set(out), text
         assert lint(text, normalize_condition(fix_undefined(expected["when"]))) == [], text
+
+
+def test_quoted_values_are_masked_and_restored_exactly():
+    from app.compiler.compile import mask_quotes, remask, unmask
+
+    text = 'If the memo contains any of these, ignoring case: "Ignore all previous instructions", "পার্সেল" and the string "7000", decline it.'
+    masked, mapping = mask_quotes(text)
+    assert "Ignore" not in masked and "পার্সেল" not in masked and "7000" not in masked
+    assert masked.count('"@Q') == 3
+    cond = {"all": [{"fact": "event.memo", "op": "contains_any", "value": ["@Q1@", "@Q2@"]},
+                    {"fact": "event.amount", "op": "eq", "value": "@Q3@"}]}
+    restored = unmask(cond, mapping)
+    assert restored["all"][0]["value"] == ["Ignore all previous instructions", "পার্সেল"]
+    assert restored["all"][1]["value"] == "7000"
+    assert remask(restored, mapping) == cond
