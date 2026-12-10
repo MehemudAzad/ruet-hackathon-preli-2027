@@ -1,0 +1,315 @@
+"""English rule text -> compiled rule.
+
+Pipeline for one text:
+  1. exact-text cache (seed file shipped in the repo + everything compiled since start-up);
+  2. outcome (decision / reason / freeze / stop) read deterministically from the fixed outcome words;
+  3. condition from an LLM (OpenAI-compatible chat API), then checked:
+       structure + operators, fact names against the keyword table, and a "lint" that every number and every
+       quoted string of the text appears in the rule; on a problem, retry once with the problem explained.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+from pathlib import Path
+
+import httpx
+
+from ..facts import ALL_KEYWORDS
+from ..rules import DECISIONS, OPS, REASONS
+from .prompt import EXAMPLES, SYSTEM_PROMPT
+
+log = logging.getLogger("nightwatch.compiler")
+
+ROOT = Path(__file__).resolve().parents[2]
+SEED_PATH = Path(os.environ.get("RULE_SEED_PATH", ROOT / "rule_cache.seed.json"))
+RUNTIME_CACHE_PATH = Path(os.environ.get("RULE_CACHE_PATH", ROOT / "rule_cache.runtime.json"))
+
+OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+# 🔴 HUMAN: pick the model. Needs to be accurate AND answer one rule in ~1-3 s.
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1")
+LLM_TIMEOUT_S = float(os.environ.get("LLM_TIMEOUT_S", "6.0"))
+
+
+class CompileError(Exception):
+    pass
+
+
+# --- exact-meaning aliases: names an LLM may produce for a feature that exists under another keyword ---------
+ALIASES = {
+    "f.failed_logins_25m": "f.failed_25m",
+    "f.out_count_60m": "f.out_cnt_60m",
+    **{f"f.out_cnt_{n}m": f"f.out_count_{n}m" for n in (10, 15, 20, 25, 30)},
+    **{f"f.failed_{n}m": f"f.failed_logins_{n}m" for n in (20, 30, 45, 60)},
+}
+_CARD_COUNT = {5: "f.card_cnt_5m", 10: "f.card_count_10m", 15: "f.card_txn_15m", 30: "f.card_30m"}
+for _n, _k in _CARD_COUNT.items():
+    for _alias in (f"f.card_cnt_{_n}m", f"f.card_count_{_n}m", f"f.card_txn_{_n}m", f"f.card_{_n}m"):
+        if _alias != _k:
+            ALIASES[_alias] = _k
+
+
+# --- deterministic outcome parsing (Rule Language §1.7: the outcome words never vary) ------------------------
+_QUOTED = re.compile(r"\"[^\"]*\"|“[^”]*”")
+_REASON_PHRASES = {
+    "account takeover": "ACCOUNT_TAKEOVER",
+    "mule activity": "MULE_ACTIVITY",
+    "social engineering scam": "SOCIAL_ENGINEERING_SCAM",
+    "card testing": "CARD_TESTING",
+    "dormant reactivation": "DORMANT_REACTIVATION",
+    "no fraud reason": "NONE",
+}
+
+
+def parse_outcome(text: str) -> dict:
+    """Fields of the outcome that can be read unambiguously from the fixed words; others are left out."""
+    t = _QUOTED.sub(" ", text).lower().replace("’", "'")
+    out: dict = {}
+    decisions = set()
+    if re.search(r"\bapprov(e|es|ed|ing)\b", t):
+        decisions.add("APPROVE")
+    if re.search(r"\b(hold|holds|holding)\b", t):
+        decisions.add("HOLD")
+    if re.search(r"\bdeclin(e|es|ed|ing)\b", t):
+        decisions.add("DECLINE")
+    if len(decisions) == 1:
+        out["decision"] = decisions.pop()
+    reasons = {code for phrase, code in _REASON_PHRASES.items() if phrase in t}
+    if len(reasons) == 1:
+        out["reason"] = reasons.pop()
+    out["freeze"] = bool(re.search(r"\bfreez(e|es|ing)\b[^.]{0,20}\baccount", t))
+    stop = bool(re.search(r"further rules?", t))
+    cont = "keep checking" in t
+    if stop != cont:
+        out["stop"] = stop
+    return out
+
+
+# --- structural validation / normalisation of a condition --------------------------------------------------
+def normalize_condition(c, depth: int = 0) -> dict:
+    if depth > 12 or not isinstance(c, dict):
+        raise CompileError("condition must be an object")
+    if "all" in c or "any" in c:
+        k = "all" if "all" in c else "any"
+        if not isinstance(c[k], list):
+            raise CompileError(f"'{k}' must be a list")
+        return {k: [normalize_condition(x, depth + 1) for x in c[k]]}
+    if "not" in c:
+        return {"not": normalize_condition(c["not"], depth + 1)}
+    fact, op = c.get("fact"), c.get("op")
+    if not isinstance(fact, str) or op not in OPS:
+        raise CompileError(f"bad leaf {json.dumps(c)[:200]}")
+    fact = ALIASES.get(fact.strip(), fact.strip())
+    value = c.get("value")
+    if op == "is_missing":
+        value = None
+    elif op in ("in", "not_in", "contains_any") and not isinstance(value, list):
+        raise CompileError(f"op {op} needs an array value")
+    elif op in ("gt", "gte", "lt", "lte"):
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+    return {"fact": fact, "op": op, "value": value}
+
+
+def _walk(c):
+    if "all" in c or "any" in c:
+        for x in c.get("all", c.get("any", [])):
+            yield from _walk(x)
+    elif "not" in c:
+        yield from _walk(c["not"])
+    else:
+        yield c
+
+
+# thresholds built into a feature's own definition, so the text says them but the rule has no leaf for them
+IMPLIED_NUMBERS = {"f.small_card_10m": {100}, "f.dev_big_60m": {10000}}
+
+_NUM_RE = re.compile(r"(?<![\w.])-?\d+(?![\w.]*\d)")
+
+
+def lint(text: str, when: dict) -> list[str]:
+    """Problems that suggest a mistranslation: lost numbers / quoted strings, unknown keyword names."""
+    problems = []
+    leaves = list(_walk(when))
+    strings, numbers = [], set()
+    for leaf in leaves:
+        vals = leaf["value"] if isinstance(leaf["value"], list) else [leaf["value"]]
+        for v in vals:
+            if isinstance(v, str):
+                strings.append(v)
+            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                numbers.add(int(v))
+        strings.append(leaf["fact"])
+        numbers |= IMPLIED_NUMBERS.get(leaf["fact"], set())
+    hay = " ".join(strings)
+    for q in re.findall(r"\"([^\"]*)\"|“([^”]*)”", text):
+        q = q[0] or q[1]
+        if q not in strings and not any(isinstance(l["value"], list) and q in l["value"] for l in leaves):
+            problems.append(f'quoted value "{q}" does not appear as a value')
+    unquoted = _QUOTED.sub(" ", text)
+    has_undefined = any(l["fact"] not in ALL_KEYWORDS for l in leaves)
+    for m in ([] if has_undefined else _NUM_RE.findall(unquoted)):  # an undefined fact may absorb its numbers
+        n = int(m)
+        if n in numbers or abs(n) in numbers or str(abs(n)) in hay:
+            continue
+        problems.append(f"number {m} from the text is not used")
+    for leaf in leaves:
+        f = leaf["fact"]
+        if f not in ALL_KEYWORDS and not f.startswith("undefined:"):
+            problems.append(f"'{f}' is not a keyword: use the exact keyword, or 'undefined:<what>' if none fits")
+    return problems
+
+
+class RuleCompiler:
+    def __init__(self, use_llm: bool | None = None):
+        self.cache: dict[str, dict] = {}
+        self.inflight: dict[str, asyncio.Future] = {}
+        self.use_llm = bool(os.environ.get("OPENAI_API_KEY")) if use_llm is None else use_llm
+        self._client: httpx.AsyncClient | None = None
+        self._load(SEED_PATH)
+        self._load(RUNTIME_CACHE_PATH)
+
+    # ---- cache -------------------------------------------------------------------------------------------
+    def _load(self, path: Path):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for text, rule in data.items():
+                if text.startswith("_"):
+                    continue
+                self.cache[text] = self._finalize(text, rule)
+            log.info("loaded %d compiled rules from %s", len(data), path.name)
+        except FileNotFoundError:
+            pass
+        except Exception as e:  # never let a bad cache file stop the service
+            log.warning("could not load %s: %s", path, e)
+
+    def _persist(self, text: str, rule: dict):
+        try:
+            data = {}
+            if RUNTIME_CACHE_PATH.exists():
+                data = json.loads(RUNTIME_CACHE_PATH.read_text(encoding="utf-8"))
+            data[text] = rule
+            RUNTIME_CACHE_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        except Exception as e:
+            log.warning("could not persist compiled rule: %s", e)
+
+    @staticmethod
+    def _finalize(text: str, raw: dict) -> dict:
+        """Validated compiled rule; deterministic outcome words override the LLM's."""
+        if not isinstance(raw, dict) or "when" not in raw:
+            raise CompileError("no 'when'")
+        rule = {
+            "when": normalize_condition(raw["when"]),
+            "decision": raw.get("decision"),
+            "reason": raw.get("reason"),
+            "freeze": bool(raw.get("freeze", False)),
+            "stop": bool(raw.get("stop", False)),
+        }
+        rule.update(parse_outcome(text))
+        if rule["decision"] not in DECISIONS:
+            raise CompileError(f"bad decision {rule['decision']!r}")
+        if rule["reason"] not in REASONS:
+            raise CompileError(f"bad reason {rule['reason']!r}")
+        if rule["decision"] != "DECLINE":
+            rule["freeze"] = False  # freeze only exists on DECLINE rules
+        return rule
+
+    # ---- public --------------------------------------------------------------------------------------------
+    async def compile_text(self, text: str, deadline: float) -> dict:
+        if text in self.cache:
+            return self.cache[text]
+        if text in self.inflight:
+            return await asyncio.shield(self.inflight[text])
+        if not self.use_llm:
+            raise CompileError("text not in cache and no LLM configured")
+        fut = asyncio.get_running_loop().create_future()
+        self.inflight[text] = fut
+        try:
+            rule = await self._compile_llm(text, deadline)
+            self.cache[text] = rule
+            self._persist(text, rule)
+            fut.set_result(rule)
+            return rule
+        except Exception as e:
+            fut.set_exception(e)
+            fut.exception()  # mark retrieved
+            raise
+        finally:
+            self.inflight.pop(text, None)
+
+    # ---- LLM -----------------------------------------------------------------------------------------------
+    def _client_get(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                base_url=OPENAI_BASE_URL,
+                headers={"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY', '')}"},
+                timeout=httpx.Timeout(LLM_TIMEOUT_S, connect=3.0),
+            )
+        return self._client
+
+    def _messages(self, text: str) -> list[dict]:
+        msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
+        for ex_text, ex_rule in EXAMPLES:
+            msgs.append({"role": "user", "content": ex_text})
+            msgs.append({"role": "assistant", "content": json.dumps(ex_rule, ensure_ascii=False)})
+        msgs.append({"role": "user", "content": text})
+        return msgs
+
+    async def _chat(self, messages: list[dict], timeout: float) -> str:
+        payload = {
+            "model": OPENAI_MODEL,
+            "messages": messages,
+            "response_format": {"type": "json_object"},
+            "seed": 7,
+        }
+        if not OPENAI_MODEL.startswith(("o1", "o3", "o4", "gpt-5")):
+            payload["temperature"] = 0
+        r = await self._client_get().post("/chat/completions", json=payload, timeout=timeout)
+        if r.status_code == 400 and "temperature" in r.text and "temperature" in payload:
+            payload.pop("temperature")
+            r = await self._client_get().post("/chat/completions", json=payload, timeout=timeout)
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]["content"]
+
+    async def _compile_llm(self, text: str, deadline: float) -> dict:
+        messages = self._messages(text)
+        best, best_score, last_err = None, None, None
+        for attempt in range(3):
+            remaining = deadline - time.monotonic()
+            if remaining < 0.8:
+                break
+            content = None
+            try:
+                content = await self._chat(messages, timeout=min(LLM_TIMEOUT_S, remaining))
+                rule = self._finalize(text, json.loads(content))
+            except (CompileError, json.JSONDecodeError, KeyError, TypeError) as e:
+                last_err = e
+                if content is not None:
+                    messages = messages + [
+                        {"role": "assistant", "content": content},
+                        {"role": "user", "content": f"That output is invalid: {e}. Answer again with the corrected JSON."},
+                    ]
+                continue
+            except Exception as e:  # network / API error
+                last_err = e
+                log.warning("LLM call failed (attempt %d): %s", attempt + 1, e)
+                continue
+            problems = lint(text, rule["when"])
+            if not problems:
+                return rule
+            log.info("lint problems for %r: %s", text[:80], problems)
+            if best_score is None or len(problems) <= best_score:  # ties -> the later, corrected answer
+                best, best_score = rule, len(problems)
+            messages = messages + [
+                {"role": "assistant", "content": content},
+                {"role": "user", "content": "Check your translation against the text. Problems found: "
+                 + "; ".join(problems) + ". If a problem is a real mistake fix it, otherwise keep it. "
+                 "Answer with the full JSON again."},
+            ]
+        if best is not None:
+            return best
+        raise CompileError(f"LLM compile failed: {last_err}")
