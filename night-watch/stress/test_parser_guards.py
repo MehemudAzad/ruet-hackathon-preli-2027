@@ -33,7 +33,7 @@ CASES = [
     ("the customer is aged 25 or less", L(AGE, "eq", "18-25")),
     ("the customer is aged no more than 25", L(AGE, "eq", "18-25")),
     ("the customer is aged at least 46", L(AGE, "in", ["46-59", "60+"])),
-    ("the customer is aged 18 to 25", REFUSED),          # parsed as eq 25
+    ("the customer is aged 18 to 25", L(AGE, "eq", "18-25")),  # was eq 25
     ("the customer is aged at least 30", REFUSED),       # not a band boundary
     ("the customer's age band equals the number 60", L(AGE, "eq", 60)),  # typed value, said as such
     # bug 2: "this amount" took the previous clause's fact
@@ -90,6 +90,34 @@ CASES = [
     ("it's a transfer to a payee they have never paid before", L("counterparty.is_new", "eq", True)),
     ("the customer's transfers and logins in the 60 minutes before this one add up to 100000 Taka or more",
      L("f.cust_amt_60m", "gte", 100000)),
+    # COMPILER_BUGS.md (teammate's independent test, 10 Dec ~21:00)
+    ("the hour a clock in Dhaka showed when this happened is one of these: 22, 23, 0, 1",  # bug 1
+     L("txn.hour", "in", [22, 23, 0, 1])),
+    ("the amount is one of these: 100, 200", L("event.amount", "in", [100, 200])),
+    ("the same card made 3 or more earlier card payments whose amount is 100 Taka or less in the 10 minutes "  # bug 2
+     "before this one", L("f.small_card_10m", "gte", 3)),
+    ("the number of earlier card payments of the same card whose amount is at most 100 in the 10 minutes before "
+     "this event is 3 or more", L("f.small_card_10m", "gte", 3)),
+    ("this device made 3 or more earlier transfers or MFS cash-outs whose amount is 10000 Taka or more in the 60 "
+     "minutes before this one", L("f.dev_big_60m", "gte", 3)),
+    ("the same card made at least 3 earlier card payments in the 10 minutes before this one, each of 100 Taka or "  # 3
+     "less", L("f.small_card_10m", "gte", 3)),
+    ("this account made 3 or more outgoing payments (transfers and MFS cash-outs) in the 10 minutes before this "  # 4
+     "one", L("undefined", "gte", 3)),
+    ("this account made 3 or more outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in "
+     "the 10 minutes before this one", L("f.out_count_10m", "gte", 3)),
+    ('the customer\'s home city is one of these: "Dhaka", "Khulna"',  # bug 5
+     L("event.customer.home_geo", "in", ["Dhaka", "Khulna"])),
+    ("the account is more than 90 days old", L("event.customer.account_age_days", "gt", 90)),  # bug 6
+    ("the customer is not elderly", REFUSED),  # bug 7
+    ("the same device had 3 or more transfers or MFS cash-outs of 20000 Taka or more in the 60 minutes before "  # 8
+     "this one", L("undefined", "gte", 3)),
+    ("either the same card made 3 or more earlier card payments of 50 Taka or less in the 10 minutes before this "
+     "one, or the amount is 90000 Taka or more",
+     {"any": [L("undefined", "gte", 3), L("event.amount", "gte", 90000)]}),
+    ("the customer is aged 26 to 35", L(AGE, "eq", "26-35")),
+    ('the memo is one of these: "7000", the string "8000"', L("event.memo", "in", ["7000", "8000"])),
+    ("the hour on a clock in Dhaka is  less than  6", L("txn.hour", "lt", 6)),  # bug 9: double spaces
 ]
 
 

@@ -119,7 +119,7 @@ class Lexer:
         s = S(rf"{pre}{this}\s+(?:is\s+)?left\s+out(?:\s+of\s+(?:the|this)\s+(?:count|total|sum|tally))?{tail}",
               " ⟦EXC 0⟧ ")
         # ", each of 10000 Taka or more," describes the counted payments (a feature filter), not a separate clause
-        s = S(r",\s*(each\s+(?:of|for|worth|at)\s+[^,;:]*?)\s*(?=,|\bin the \d+ minutes)", r" \1 ")
+        s = S(r",\s*(each\s+(?:of|for|worth|at)\s+[^,;:]*?)\s*(?=,|\bin the \d+ minutes|$)", r" \1 ")
         s = S(r"(each\s+(?:of|for|worth|at)\s+[^,;:]*?)\s*,\s*(?=in the \d+ minutes)", r"\1 ")
         s = S(rf"{pre}{inc_w}\s+{this}{tail}", " ⟦INC 0⟧ ")
         s = S(rf"{pre}{this}(?:\s+again|\s+also)?\s+{inc_w}{tail}", " ⟦INC 0⟧ ")
@@ -136,14 +136,16 @@ class Lexer:
         s = S(r"\b(?:is |are |was )?one of an empty list(?: of values)?(?:,? which is never true)?", " ⟦IN_E 0⟧ ")
         # age bands before numbers are touched
         s = S(r"\b(?:aged|age)\s+60\s*(?:or (?:more|older|above)|\+)", " aged ⟦AB 60+⟧ ")
+        s = S(r"\baged\s+(18\s+to\s+25|26\s+to\s+35|36\s+to\s+45|46\s+to\s+59)\b",
+              lambda m: " aged ⟦AB " + re.sub(r"\s+to\s+", "-", m.group(1)) + "⟧ ")
         s = S(r"(?<!⟦AB )\b(18-25|26-35|36-45|46-59|60\+)", lambda m: f" ⟦AB {m.group(1)}⟧ ")
         # lists of event kinds ("transfers, MFS cash-outs, card payments or bill payments", "logged in or made transfers")
         s = re.sub(r"\(\s*(?:\d+|[a-z])\s*\)", " ", s)  # numbered list markers
         s = _KIND_LIST_RE.sub(lambda m: self.tok("K", kinds_in(m.group(0))), s)
         s = s.replace("(", " ").replace(")", " ")
         # value lists
-        val = (r"(?:(?:a|an|the)\s+)?(?:⟦(?:Q|K|AB) \S+⟧|(?-i:[A-Z][A-Z0-9_]*\+?)\b|"
-               rf"(?:{_ENUM_PLAIN})\b)")
+        val = (r"(?:(?:a|an|the)\s+(?:(?:string|number)\s+)?)?(?:⟦(?:Q|K|AB|STR|NUM) \S+⟧|(?-i:[A-Z][A-Z0-9_]*\+?)\b|"
+               rf"(?:{_ENUM_PLAIN})\b|(?<![\w.])-?\d+(?![\w.]))")
         vlist = rf"({val}(?:\s*(?:,\s*(?:and\s+|or\s+)?|\s+and\s+|\s+or\s+)\s*{val})*)"
         s = S(rf"\bcontains any of (?:these|the following)(?: values| words)?\s*(?:,\s*ignoring case\s*)?:?\s*{vlist}"
               r"(?:\s*,?\s*ignoring case)?", lambda m: self.tok("CONTAINS", self._vals(m.group(1))))
@@ -189,9 +191,14 @@ class Lexer:
 
     def _vals(self, raw: str) -> list:
         out = []
-        for m in re.finditer(rf"⟦(Q|K|AB) (\S+)⟧|((?-i:[A-Z][A-Z0-9_]*\+?)|(?i:{_ENUM_PLAIN})\b)", raw):
-            if m.group(1) == "Q":
+        for m in re.finditer(rf"⟦(Q|K|AB|STR|NUM) (\S+)⟧|((?-i:[A-Z][A-Z0-9_]*\+?)|(?i:{_ENUM_PLAIN})\b)|"
+                             r"(?<![\w.])(-?\d+)(?![\w.])", raw):
+            if m.group(4) is not None:  # a number in a list ("is one of these: 22, 23, 0, 1")
+                out.append(("N", int(m.group(4))))
+            elif m.group(1) in ("Q", "STR"):  # "the string "8000"" in a list: the string, kept exactly
                 out.append(("Q", self.store[int(m.group(2))]))
+            elif m.group(1) == "NUM":  # "the number 5" in a list
+                out.append(("N", self.store[int(m.group(2))]))
             elif m.group(1) == "K":
                 out.extend(("W", k) for k in self.store[int(m.group(2))])
             elif m.group(1) == "AB":
@@ -380,10 +387,30 @@ class Clause:
             if o[1] == "MISSING" and len(ops) > 1 and re.search(r"\bwhose\b", " ".join(toks[:o[0]]), re.I):
                 is_filter = True
             (filt_ops if is_filter else leaf_ops).append(o)
+        drop = set()
+        if len(leaf_ops) == 2 and not filt_ops and all(o[1] in OPS_CMP for o in leaf_ops):
+            # the keyword table's own wording: "earlier card payments ... whose amount is at most 100, in the 10
+            # minutes ..." -> the comparison between the counted kind and the window is the feature's filter
+            low = [t.lower() for t in toks]
+            win = next((n for n in range(len(low) - 3) if low[n] in ("in", "during", "over", "within")
+                        and low[n + 1] == "the" and low[n + 2].isdigit() and low[n + 3].startswith("minute")), None)
+            intro = re.compile(r"(?:whose (?:event\.)?amount (?:is|was)|with an amount of|that (?:were|was)|"
+                               r"which (?:were|was)|each(?: of| for| worth)?)$")
+            for o in leaf_ops:
+                if win is None or o[0] > win:
+                    continue
+                idx = [n for n in range(max(0, o[0] - 7), o[0]) if low[n] not in (",", ";")]
+                m = intro.search(" ".join(low[n] for n in idx))
+                if m and any(Parser.kind(t) == "K" or _KIND_RE.fullmatch(t) or
+                             t.lower() in ("payments", "transfers", "cash-outs", "cashouts", "outs") for t in toks[:o[0]]):
+                    drop.update(idx[len(idx) - len(m.group(0).split()):])
+                    leaf_ops.remove(o)
+                    filt_ops.append(o)
+                    break
         if len(leaf_ops) > 1:
             raise RuleParseError(f"two comparisons in one clause: {' '.join(toks)}")
 
-        op, value, used = None, None, set()
+        op, value, used = None, None, set(drop)
         if leaf_ops:
             i, k, payload = leaf_ops[0]
             used.add(i)
@@ -524,8 +551,8 @@ def feature_sig(s, filt):
     for m in re.finditer(r"⟦k (\d+)⟧", s):
         kinds.extend(STORE_REF[0][int(m.group(1))])
     s_nok = re.sub(r"⟦k \d+⟧", " ", s)
-    if has(s_nok, r"\boutgoing payments?\b|\bpayments? out\b|\boutgoing\b"):
-        kinds.extend(OUT4)
+    if has(s_nok, r"\boutgoing payments?\b|\bpayments? out\b|\boutgoing\b") and not kinds:
+        kinds.extend(OUT4)  # a listed set of kinds ("outgoing payments (transfers and MFS cash-outs)") wins
     if has(s_nok, r"\bfail(?:ed|ure|ing)? (?:to )?log(?:ged)?[- ]?in|\bfailed log[- ]?ins?|\bunsuccessful log|"
                   r"\blog[- ]?ins? (?:that )?failed"):
         kinds.append("LOGIN")
@@ -609,6 +636,7 @@ def feature_sig(s, filt):
         f = "failed"
     elif has(s, r"\bsuccess|\bsucceeded|\bworked\b"):
         f = "ok"
+    untabled = False
     for k, v in filt:
         if k == "MISSING":
             f = "never_paid"
@@ -616,19 +644,23 @@ def feature_sig(s, filt):
             f = "big"
         elif k == "LTE" and v == 100:
             f = "small"
-        else:
-            raise RuleParseError(f"filter {k} {v} is not a feature filter")
+        else:  # a threshold the keyword table does not define: this leaf is undefined, the rule lives (§1.6 item 5)
+            untabled = True
     if kind in ("sum", "count", "max") and has(s, r"\bnever (?:been )?paid|\bnew payees?|\bnot paid before|"
                                                  r"\bfirst time"):
         f = "never_paid"
     if f == "never_paid" and key == _F.PAYEE:  # "payee" described the filter ("first paying the payee"), not the key
         key = _F.CUSTOMER if has(s_key, r"\bcustomer\b|\bthey\b|\btheir\b") and not has(s_key, r"\baccount\b") \
             else _F.ACCOUNT
+    if untabled:
+        f = "untabled"  # matches no feature (match_feature), whatever else the clause says
     inc = True if "⟦inc" in s else False if "⟦exc" in s else None
     return {"kind": kind, "types": types, "window": window, "key": key, "filter": f, "inc": inc, "value": value}
 
 
 def match_feature(sig):
+    if sig["filter"] == "untabled":
+        return None
     cands = []
     for f in FEATURES.values():
         if f.kind != sig["kind"] or frozenset(f.types) != sig["types"]:
@@ -749,7 +781,7 @@ def resolve(subj, op, value, filt, store, last_fact):
         return out("counterparty.confirmed_fraud", "eq", True)
     if has(s, r"last active|inactive|last activity|days since .*active|dormant for"):
         return out("event.customer.last_active_days")
-    if has(s, r"account (?:was )?opened|account age|age of the account|account is \S+ days old|opened .* days"):
+    if has(s, r"account (?:was )?opened|account age|age of the account|account (?:is|was) .*?days old|opened .* days"):
         return out("event.customer.account_age_days")
     if has(s, r"age band|\baged\b|\bage\b"):
         return out("event.customer.age_band")

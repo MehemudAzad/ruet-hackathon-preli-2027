@@ -4,3 +4,4 @@ __pycache__/
 .pytest_cache/
 rule_cache.runtime.json
 .env
+mutation_failures.json

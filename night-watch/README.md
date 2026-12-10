@@ -59,7 +59,7 @@ Deploy with the `Dockerfile` or `Procfile`: **one** instance, **one** worker (al
 ## Test
 
 ```bash
-.venv/bin/python -m pytest -q tests stress/test_engine_stress.py stress/test_parser_guards.py   # 398 tests
+.venv/bin/python -m pytest -q tests stress/test_engine_stress.py stress/test_parser_guards.py   # 414 tests
 python3 -I scripts/replay_night.py ../problems/Night_Watch_Night_0.json --url http://127.0.0.1:8000 -v
 .venv/bin/python stress/robustness.py --url http://127.0.0.1:8000      # black-box attack on a running server
 .venv/bin/python stress/paraphrase_fuzz.py                             # parser: meaning-preserving rewordings
@@ -69,7 +69,7 @@ python3 -I scripts/replay_night.py ../problems/Night_Watch_Night_0.json --url ht
 OPENAI_API_KEY=sk-... .venv/bin/python scripts/compile_check.py --repeat 3   # LLM translation accuracy
 ```
 
-Test reports: `stress/PARSER_REVIEW.md`, `stress/AUDIT_BUGS.md` (parser audits), `LLM_TEST_REPORT.md` (LLM runs),
+Test reports: `stress/PARSER_REVIEW.md`, `stress/AUDIT_BUGS.md`, `stress/COMPILER_BUGS.md` (parser audits), `LLM_TEST_REPORT.md` (LLM runs),
 `stress/FINDINGS.md` (engine stress tests).
 
 ## How it works

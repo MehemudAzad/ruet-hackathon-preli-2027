@@ -79,6 +79,13 @@ _ODD_COMPARE = re.compile(r"\b(?:greater|exceeds?|exceeded|exceeding|above|below
 _ODD_STRUCTURE = re.compile(r"\b(?:unless|except|otherwise)\b")
 
 
+def _squash(text: str) -> str:
+    """Runs of whitespace outside quoted values -> one space (double spaces broke outcome stripping, and long runs
+    made the parser's regexes slow). Quoted values are kept exactly (§1.7: spacing kept)."""
+    parts = re.split(r'("[^"]*"|“[^”]*”)', text)
+    return "".join(p if i % 2 else re.sub(r"\s+", " ", p) for i, p in enumerate(parts)).strip()
+
+
 def _guard_negation(text: str) -> None:
     t = _QUOTED.sub(" ", text).lower().replace("’", "'")
     left = _NEG_WORD.search(_NEG_HANDLED.sub(" ", t))
@@ -393,11 +400,12 @@ class RuleCompiler:
         if text in self.inflight:
             return await asyncio.shield(self.inflight[text])
         try:  # deterministic compiler first: no network, same answer every time
-            _guard_negation(text)
-            when = _guard_age_band(text, compile_when(text))
-            _guard_types(text, when)
-            rule = self._finalize(text, {"when": when})
-            lost = [p for p in lint(text, rule["when"]) if "not a keyword" not in p]
+            t = _squash(text)  # cache key stays the exact text
+            _guard_negation(t)
+            when = _guard_age_band(t, compile_when(t))
+            _guard_types(t, when)
+            rule = self._finalize(t, {"when": when})
+            lost = [p for p in lint(t, rule["when"]) if "not a keyword" not in p]
             if lost:  # a value of the text is missing from the rule: certainly a misparse, don't run it
                 raise CompileError("; ".join(lost))
             self.cache[text] = rule
