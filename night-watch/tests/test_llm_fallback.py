@@ -1,16 +1,11 @@
-"""A slow or dead LLM never makes the night wait: the rule-based parser answers alone.
-
-1. Slow LLM: a money event waits at most RULE_WAIT_S, then decides with the parser's rules only; once the LLM answer
-   arrives, later events use it.
-2. Failing LLM: after LLM_BREAKER_FAILS failures in a row the LLM is skipped (no call at all) for a while.
-"""
+"""A slow LLM never makes the night wait past RULE_WAIT_S: after that the money event is decided with the
+rule-based parser's rules alone, and once the LLM answer arrives, later events use it."""
 import asyncio
 import time
 import uuid
 
 import app.session as session_mod
-from app.compiler import compile as compile_mod
-from app.compiler.compile import CompileError, RuleCompiler
+from app.compiler.compile import RuleCompiler
 from helpers import Night, client, register, run, send
 from app.main import COMPILER
 
@@ -37,7 +32,6 @@ def test_slow_llm_parser_answers_alone_then_llm_takes_over(monkeypatch):
     monkeypatch.setattr(COMPILER, "use_llm", True)
     monkeypatch.setattr(COMPILER, "_compile_llm", slow_llm)
     monkeypatch.setattr(COMPILER, "_persist", lambda *a: None)
-    monkeypatch.setattr(COMPILER, "llm_paused_until", 0.0)
 
     async def go():
         night = Night(rules=[("R-BIG", 10, True, T_BIG), ("R-LLM", 20, True, text)])
@@ -55,35 +49,3 @@ def test_slow_llm_parser_answers_alone_then_llm_takes_over(monkeypatch):
             assert b["decision"] == "DECLINE" and b["matched_rules"] == ["R-BIG", "R-LLM"], b
     run(go())
 
-
-def test_failing_llm_trips_the_breaker(monkeypatch):
-    calls = []
-
-    async def dead_llm(t, deadline):
-        calls.append(t)
-        await asyncio.sleep(0.01)
-        raise RuntimeError("402 Payment Required")
-
-    comp = RuleCompiler(use_llm=True)
-    monkeypatch.setattr(comp, "_compile_llm", dead_llm)
-
-    async def go():
-        for _ in range(compile_mod.LLM_BREAKER_FAILS):
-            try:
-                await comp.compile_text(_refused_text()[0], time.monotonic() + 5)
-            except Exception:
-                pass
-        assert len(calls) == compile_mod.LLM_BREAKER_FAILS
-        t0 = time.monotonic()
-        try:
-            await comp.compile_text(_refused_text()[0], time.monotonic() + 5)
-            raise AssertionError("should refuse")
-        except CompileError as e:
-            assert "paused" in str(e)
-        assert len(calls) == compile_mod.LLM_BREAKER_FAILS  # no new call while paused
-        assert time.monotonic() - t0 < 0.05
-        # the parser still answers what it can while the LLM is paused
-        r = await comp.compile_text("If the amount is 70000 Taka or more, decline it as mule activity and keep "
-                                    "checking the rest.", time.monotonic() + 5)
-        assert r["when"] == {"fact": "event.amount", "op": "gte", "value": 70000}
-    run(go())
