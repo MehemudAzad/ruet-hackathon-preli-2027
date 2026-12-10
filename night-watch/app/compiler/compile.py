@@ -62,11 +62,21 @@ _NEG_HANDLED = re.compile(
     r"|\b(?:has |had |have )?never (?:been )?paid\b|\bnot paid (?:\w+ )?before\b"
     r"|\b(?:do not|don't) (?:check|look at|evaluate|run|apply|consider|go on|continue)\b"
     r"|\bwith(?:out)? (?:a |any |no )?(?:fraud )?reason\b"
-    r"|\bnot (?:made |done )?(?:in|from|at) (?:\S+ ){0,3}home\b"
+    r"|\bnot (?:made |done )?(?:in|from|at) (?:\S+ ){0,3}(?:home|usual)\b"  # "usual city": keyword-table wording
 )
 _QUOTED = re.compile(r'"[^"]*"|“[^”]*”')
 _AGE_BANDS = (("18-25", 18, 25), ("26-35", 26, 35), ("36-45", 36, 45), ("46-59", 46, 59), ("60+", 60, 10**9))
 _CMP = {"gt": lambda a, b: a > b, "gte": lambda a, b: a >= b, "lt": lambda a, b: a < b, "lte": lambda a, b: a <= b}
+
+
+# Comparison words outside §1.7's closed set ("more than", "at least", "X or less" ...) right before a number: the
+# parser took the number as eq ("greater than 5000" -> eq 5000). "Unless / except / otherwise" flip or split a rule.
+_ODD_COMPARE = re.compile(r"\b(?:greater|exceeds?|exceeded|exceeding|above|below|under|over|"
+                          r"(?<!add )(?<!adds )(?<!added )(?<!adding )(?<!come )(?<!comes )(?<!came )up to|"
+                          r"between|higher|lower|beyond|bigger|smaller|larger)(?:\s+(?:than|or equal to|equal to))?\s+-?\d")
+# "unless / except / otherwise" flip or split a rule; keyword-table wordings the parser maps to the wrong field.
+_ODD_STRUCTURE = re.compile(r"\b(?:unless|except|otherwise)\b|\bown account\b|\baccount at the bank\b|"
+                            r"\bsaved as a payee\b|\bhow the password was reset\b")
 
 
 def _guard_negation(text: str) -> None:
@@ -74,6 +84,49 @@ def _guard_negation(text: str) -> None:
     left = _NEG_WORD.search(_NEG_HANDLED.sub(" ", t))
     if left:
         raise CompileError(f"negation the rule-based compiler does not handle: {t[max(0, left.start() - 40):left.end() + 20]!r}")
+    odd = _ODD_COMPARE.search(t) or _ODD_STRUCTURE.search(t)
+    if odd:
+        raise CompileError(f"wording the rule-based compiler does not handle: {odd.group(0)!r}")
+
+
+# Value types each fact can hold. A compiled leaf whose value cannot fit its fact is a misparse (e.g. "neither ... nor"
+# -> counterparty.is_new gte 5000, a home-city list -> txn.geo_is_home not_in [...]): refuse it.
+_BOOL_FACTS = {"txn.geo_is_home", "counterparty.is_new", "counterparty.confirmed_fraud", "event.success"}
+_NUM_FACTS = {"event.amount", "event.customer.account_age_days", "event.customer.last_active_days",
+              "event.customer.avg_monthly_out", "event.ref_seq", "account.balance", "txn.hour",
+              "txn.amount_pct_of_monthly_avg", "counterparty.first_seen_days", "counterparty.mins_since_beneficiary_add"}
+
+
+def _guard_types(text: str, node) -> None:
+    if isinstance(node, list):
+        for n in node:
+            _guard_types(text, n)
+        return
+    if not isinstance(node, dict):
+        return
+    if "fact" not in node:
+        for v in node.values():
+            _guard_types(text, v)
+        return
+    from ..features import FEATURES  # local: keeps import order simple
+    fact, op, v = node["fact"], node.get("op"), node.get("value")
+    if op == "is_missing" or v is None:
+        return
+    if re.search(r"\bthe (?:number|string)\b|\btrue\b|\bfalse\b", text, re.I):
+        return  # a typed value said as such (§1.7 Types): anything goes
+    f = FEATURES.get(fact)
+    vals = v if isinstance(v, list) else [v]
+    is_num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)  # noqa: E731
+    if fact in _BOOL_FACTS:
+        ok = op in ("eq", "neq") and isinstance(v, bool)
+    elif fact in _NUM_FACTS or (f is not None and f.kind != "last"):
+        ok = op != "contains_any" and all(is_num(x) for x in vals)
+    elif fact in ALL_KEYWORDS or f is not None:  # strings / enums
+        ok = op not in ("gt", "gte", "lt", "lte") and all(isinstance(x, str) for x in vals)
+    else:
+        return  # undefined fact: always missing anyway
+    if not ok:
+        raise CompileError(f"value {v!r} ({op}) cannot fit {fact}")
 
 
 def _guard_age_band(text: str, node):
@@ -341,7 +394,9 @@ class RuleCompiler:
             return await asyncio.shield(self.inflight[text])
         try:  # deterministic compiler first: no network, same answer every time
             _guard_negation(text)
-            rule = self._finalize(text, {"when": _guard_age_band(text, compile_when(text))})
+            when = _guard_age_band(text, compile_when(text))
+            _guard_types(text, when)
+            rule = self._finalize(text, {"when": when})
             lost = [p for p in lint(text, rule["when"]) if "not a keyword" not in p]
             if lost:  # a value of the text is missing from the rule: certainly a misparse, don't run it
                 raise CompileError("; ".join(lost))

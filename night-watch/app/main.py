@@ -79,7 +79,17 @@ async def decide(request: Request) -> JSONResponse:
     return JSONResponse(body, status_code=status)
 
 
-app = Starlette(routes=[
+_routes = Starlette(routes=[
     Route("/health", health, methods=["GET"]),
     Route("/decide", decide, methods=["POST"]),
 ])
+
+
+async def app(scope, receive, send):
+    """Tolerate a base URL submitted with a trailing slash: "//decide" and "/decide/" are "/decide"."""
+    if scope["type"] == "http":
+        path = scope["path"]
+        norm = "/" + "/".join(p for p in path.split("/") if p)
+        if norm != path:
+            scope = dict(scope, path=norm, raw_path=norm.encode())
+    await _routes(scope, receive, send)

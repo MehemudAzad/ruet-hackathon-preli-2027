@@ -679,10 +679,10 @@ def resolve(subj, op, value, filt, store, last_fact):
             return L(fact, o, v)
         return L(fact, o, enum_value(fact, v) if isinstance(v, tuple) else v)
 
-    # "that hour", "that amount": the previous clause's fact. "this amount" is NOT anaphora: it is the current
-    # event's amount (event.amount, resolved below), whatever the previous clause talked about.
-    if re.fullmatch(r" (?:(?:that|the same) (?:hour|amount|number|count|value|total|fact|one)|"
-                    r"this (?:hour|number|count|value|total|fact|one)) (?:is|was)? ?", s) \
+    # "that hour", "that amount": the previous clause's fact. "this amount" / "the same amount" are NOT anaphora:
+    # they are the current event's amount (event.amount, resolved below), whatever the previous clause talked about.
+    if re.fullmatch(r" (?:that (?:hour|amount|number|count|value|total|fact|one)|"
+                    r"(?:this|the same) (?:hour|number|count|value|total|fact|one)) (?:is|was)? ?", s) \
             and last_fact:
         return out(last_fact)
 

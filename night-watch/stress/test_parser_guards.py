@@ -64,6 +64,30 @@ CASES = [
     ("it is not the case that the memo is missing or null", {"not": L("event.memo", "is_missing")}),
     ("the amount is no more than 500 Taka", L("event.amount", "lte", 500)),
     ('the memo contains any of these, ignoring case: "not", "never"', L("event.memo", "contains_any", ["not", "never"])),
+    # AUDIT_BUGS.md (teammate's audit, 10 Dec): every WRONG must now be OK or REFUSED
+    ("the amount is greater than 5000 Taka", REFUSED),     # was eq 5000
+    ("the amount exceeds 5000 Taka", REFUSED),
+    ("the amount is above 5000 Taka", REFUSED),
+    ("the amount is under 5000 Taka", REFUSED),
+    ("the amount is up to 5000 Taka", REFUSED),
+    ("the amount is between 100 and 5000 Taka", REFUSED),
+    ("the payee has not been confirmed as a fraudster", REFUSED),
+    ("the card was not used online", REFUSED),
+    ("the login did not succeed", REFUSED),
+    ("the customer has not changed devices 30 minutes ago or less", REFUSED),
+    ("neither the amount is 5000 Taka or more nor the payee is new", REFUSED),
+    ("the payee is new unless the amount is 5000 Taka or more", REFUSED),
+    ("both the hour a clock in Dhaka showed is 3 or more and the same amount is 500 or more",
+     {"all": [L("event.amount", "gte", 500), L("txn.hour", "gte", 3)]}),
+    ("the customer is aged 46 or more", L(AGE, "in", ["46-59", "60+"])),
+    ('the customer\'s own account at the bank is "A-7"', REFUSED),
+    ('the customer\'s home city is none of these: "Dhaka", "Khulna"', REFUSED),
+    ('the account saved as a payee is "X-9"', REFUSED),
+    # ... and what must keep working
+    ("the event was not made in the customer's usual city", L("txn.geo_is_home", "eq", False)),
+    ("it's a transfer to a payee they have never paid before", L("counterparty.is_new", "eq", True)),
+    ("the customer's transfers and logins in the 60 minutes before this one add up to 100000 Taka or more",
+     L("f.cust_amt_60m", "gte", 100000)),
 ]
 
 

@@ -175,11 +175,15 @@ async def group_c(c):
         stats = {r[0] for r in res}
         if len(bodies) != 1 or len(stats) != 1:
             fail("C", f"seq {s} x10 concurrently gave {len(bodies)} different answers: {stats}")
-        alt = copy.deepcopy(ev)
+        alt = copy.deepcopy(ev)  # one real difference that keeps the event valid
         if "amount" in alt:
             alt["amount"] += 1
+        elif "rules" in alt:
+            alt["rules"]["version"] = str(alt["rules"].get("version")) + "-x"
+        elif "device_id" in alt:
+            alt["device_id"] += "-x"
         else:
-            alt["ts"] = alt["ts"].replace(":00+", ":01+") if ":00+" in alt["ts"] else alt["ts"][:-7] + "59+06:00"
+            alt["customer"]["home_geo"] = str(alt["customer"].get("home_geo")) + "-x"
         st, b, _ = await post(c, alt)
         if alt != ev and (st != 409 or b.get("error") != "PAYLOAD_MISMATCH"):
             fail("C", f"seq {s} different payload -> {st} {b} (want 409 PAYLOAD_MISMATCH)")

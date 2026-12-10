@@ -27,9 +27,43 @@ RULE_WAIT_S = float(os.environ.get("RULE_WAIT_S", "6.0"))
 LATE_RETRIES = int(os.environ.get("LATE_RETRIES", "8"))  # background retries for a rule that missed its deadline
 
 
+# Problem Statement §7.2/§7.3: the envelope plus the fields each type lists. "Fields that are not listed in this
+# document may appear on any event. Ignore them." -> unlisted fields are dropped before anything reads the event
+# (a decoy "amount" on a LOGIN must not reach f.cust_amt_60m, a "geo" on a CARD_TXN must not reach txn.geo_is_home).
+ENVELOPE = ("session_id", "seq", "type", "ts", "received_at")
+LISTED = {
+    "ANALYST_VERDICT": ("ref_seq", "verdict"),
+    "BENEFICIARY_ADD": ("customer", "beneficiary"),
+    "BILL_PAY": ("customer", "account_id", "amount", "biller_category"),
+    "CARD_TXN": ("customer", "account_id", "amount", "card_id", "merchant", "entry_mode"),
+    "DEVICE_CHANGE": ("customer", "old_device_id", "new_device_id"),
+    "LOGIN": ("customer", "device_id", "geo", "success"),
+    "MFS_CASHOUT": ("customer", "account_id", "amount", "agent_id", "geo", "memo"),
+    "PASSWORD_RESET": ("customer", "device_id", "method"),
+    "REMITTANCE_IN": ("customer", "account_id", "amount", "source_country"),
+    "RULES_UPDATE": ("rules",),
+    "SALARY_CREDIT": ("customer", "account_id", "amount", "source"),
+    "SESSION_END": (),
+    "SESSION_START": ("config",),
+    "SIM_SWAP": ("customer",),
+    "TRANSFER": ("customer", "account_id", "amount", "rail", "device_id", "geo", "counterparty", "memo"),
+}
+
+
+def listed_only(ev: dict) -> dict:
+    keep = LISTED.get(ev.get("type"))
+    if keep is None:
+        return ev
+    return {k: v for k, v in ev.items() if k in ENVELOPE or k in keep}
+
+
 def fingerprint(ev: dict) -> str:
-    # 🟡 JUDGEMENT: received_at is excluded, since a re-delivery may carry a new receive time.
-    return json.dumps({k: v for k, v in ev.items() if k != "received_at"}, sort_keys=True, ensure_ascii=False)
+    # 🟡 JUDGEMENT: received_at is excluded, since a re-delivery may carry a new receive time; unlisted fields are
+    # ignored (§7.2), and memo absent == memo null (§7.3 "may be absent or null").
+    fp = {k: v for k, v in listed_only(ev).items() if k != "received_at"}
+    if fp.get("memo", 0) is None:
+        del fp["memo"]
+    return json.dumps(fp, sort_keys=True, ensure_ascii=False)
 
 
 def _never() -> dict:
@@ -147,7 +181,7 @@ class Session:
         self.history: list[Rec] = []
         self.events: dict[int, dict] = {}
         self.responses: dict[int, tuple[int, dict, str]] = {}
-        self.given_up: set[int] = set()
+        self.skipped: list[tuple[int, int]] = []  # given-up seq ranges [lo, hi) at or above next_seq
         self.pending: dict[int, Pending] = {}
         self.next_seq = 1
         self.ruleset: Ruleset | None = None
@@ -168,12 +202,13 @@ class Session:
             if p.fp != fp:
                 return 409, {"error": "PAYLOAD_MISMATCH"}
             return await asyncio.shield(p.fut)
-        if seq < self.next_seq:  # its slot was given up
+        if seq < self.next_seq or self._skip_range(seq):  # its slot was given up
             return 409, {"error": "STALE_SEQ"}
         p = Pending(ev, fp, asyncio.get_running_loop().create_future(), arrival)
         self.pending[seq] = p
         self._prefetch(ev, arrival)
         self._kick()
+        self._arm_gap()
         return await asyncio.shield(p.fut)
 
     def _prefetch(self, ev: dict, arrival: float):
@@ -196,8 +231,13 @@ class Session:
             return
         self.draining = True
         try:
-            while self.next_seq in self.pending:
-                self._cancel_gap()
+            while True:
+                r = self._skip_range(self.next_seq)
+                if r is not None:  # given up (possibly while an earlier event was still being processed)
+                    self.next_seq = r[1]
+                    continue
+                if self.next_seq not in self.pending:
+                    break
                 p = self.pending[self.next_seq]
                 seq = self.next_seq
                 try:
@@ -212,11 +252,43 @@ class Session:
                     p.fut.set_result((status, body))
         finally:
             self.draining = False
+            self.skipped = [(lo, hi) for lo, hi in self.skipped if hi > self.next_seq]
         self._arm_gap()
 
+    # 🟡 JUDGEMENT (gap timeout, §6.2): a missing seq is given up gap_timeout after the FIRST event above it arrived,
+    # independently of how busy the night is. So every gap of a wave expires ~1.5 s after the wave, even while an
+    # earlier event still waits for its rules, and a request never queues behind gaps one after another (which
+    # pushed waves with several drops past 8 s). Late copies of a dropped event come >= 4 s later: STALE_SEQ.
+    def _skip_range(self, seq: int) -> tuple[int, int] | None:
+        for lo, hi in self.skipped:
+            if lo <= seq < hi:
+                return lo, hi
+        return None
+
+    def _first_gap(self) -> tuple[int, int, float] | None:
+        """(lowest missing seq, the pending seq right above it, when it expires), or None if nothing is missing."""
+        if not self.pending:
+            return None
+        top = max(self.pending)
+        s = self.next_seq
+        while s < top:
+            if s in self.pending:
+                s += 1
+                continue
+            r = self._skip_range(s)
+            if r is not None:
+                s = r[1]
+                continue
+            above = [q for q in self.pending if q > s]
+            return s, min(above), min(self.pending[q].arrival for q in above) + self.gap_s
+        return None
+
     def _arm_gap(self):
-        if self.pending and self.next_seq not in self.pending and self.gap_handle is None:
-            self.gap_handle = asyncio.get_running_loop().call_later(self.gap_s, self._on_gap)
+        self._cancel_gap()
+        g = self._first_gap()
+        if g is not None:
+            delay = max(0.0, g[2] - time.monotonic())
+            self.gap_handle = asyncio.get_running_loop().call_later(delay, self._on_gap)
 
     def _cancel_gap(self):
         if self.gap_handle is not None:
@@ -224,19 +296,18 @@ class Session:
             self.gap_handle = None
 
     def _on_gap(self):
-        # 🟡 JUDGEMENT: after one gap timeout we give up every missing seq below the lowest waiting one at once,
-        # so several lost events in a row never push a waiting request past the 8 s limit.
         self.gap_handle = None
-        if not self.draining and self.pending and self.next_seq not in self.pending:
-            lowest = min(self.pending)
-            for s in range(self.next_seq, lowest):
-                self.given_up.add(s)
-            log.info("session %s: gave up seq %s..%s", self.sid, self.next_seq, lowest - 1)
-            self.next_seq = lowest
+        now = time.monotonic() + 0.001
+        while (g := self._first_gap()) is not None and g[2] <= now:
+            lo, hi, _ = g
+            self.skipped.append((lo, hi))
+            log.info("session %s: gave up seq %s..%s", self.sid, lo, hi - 1)
         self._kick()
+        self._arm_gap()
 
     # ---- processing -----------------------------------------------------------------------------------
     async def _process(self, ev: dict, arrival: float) -> tuple[int, dict]:
+        ev = listed_only(ev)  # unlisted fields are ignored everywhere: facts, features, history
         typ = ev["type"]
         t = parse_ts(ev["ts"])
         if typ == "SESSION_START":
