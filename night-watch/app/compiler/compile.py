@@ -73,10 +73,10 @@ _CMP = {"gt": lambda a, b: a > b, "gte": lambda a, b: a >= b, "lt": lambda a, b:
 # parser took the number as eq ("greater than 5000" -> eq 5000). "Unless / except / otherwise" flip or split a rule.
 _ODD_COMPARE = re.compile(r"\b(?:greater|exceeds?|exceeded|exceeding|above|below|under|over|"
                           r"(?<!add )(?<!adds )(?<!added )(?<!adding )(?<!come )(?<!comes )(?<!came )up to|"
-                          r"between|higher|lower|beyond|bigger|smaller|larger)(?:\s+(?:than|or equal to|equal to))?\s+-?\d")
-# "unless / except / otherwise" flip or split a rule; keyword-table wordings the parser maps to the wrong field.
-_ODD_STRUCTURE = re.compile(r"\b(?:unless|except|otherwise)\b|\bown account\b|\baccount at the bank\b|"
-                            r"\bsaved as a payee\b|\bhow the password was reset\b")
+                          r"between|within|higher|lower|beyond|bigger|smaller|larger)"
+                          r"(?:\s+(?:than|or equal to|equal to))?\s+-?\d")
+# "unless / except / otherwise" flip or split a rule.
+_ODD_STRUCTURE = re.compile(r"\b(?:unless|except|otherwise)\b")
 
 
 def _guard_negation(text: str) -> None:

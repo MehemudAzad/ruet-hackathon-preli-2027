@@ -80,9 +80,11 @@ CASES = [
     ("both the hour a clock in Dhaka showed is 3 or more and the same amount is 500 or more",
      {"all": [L("event.amount", "gte", 500), L("txn.hour", "gte", 3)]}),
     ("the customer is aged 46 or more", L(AGE, "in", ["46-59", "60+"])),
-    ('the customer\'s own account at the bank is "A-7"', REFUSED),
-    ('the customer\'s home city is none of these: "Dhaka", "Khulna"', REFUSED),
-    ('the account saved as a payee is "X-9"', REFUSED),
+    ('the customer\'s own account at the bank is "A-7"', L("event.account_id", "eq", "A-7")),
+    ('the customer\'s home city is none of these: "Dhaka", "Khulna"',
+     L("event.customer.home_geo", "not_in", ["Dhaka", "Khulna"])),
+    ('the account saved as a payee is "X-9"', L("event.beneficiary.account_id", "eq", "X-9")),
+    ("the customer's SIM was swapped within 60 minutes", REFUSED),   # was undefined eq 60
     # ... and what must keep working
     ("the event was not made in the customer's usual city", L("txn.geo_is_home", "eq", False)),
     ("it's a transfer to a payee they have never paid before", L("counterparty.is_new", "eq", True)),

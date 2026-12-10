@@ -11,14 +11,15 @@ decision for each one. It runs the bank's fraud rules, which arrive as spoken En
 | Part | State |
 |---|---|
 | Validation and error codes (400 / 409) | done, tested |
-| Per-night state, isolation | done, tested |
+| Per-night state, isolation, several nights at once | done, tested |
 | Ordering: out-of-order delivery, duplicates, gap timeout, STALE_SEQ, PAYLOAD_MISMATCH | done, tested |
 | Balances, holds, hold capacity per Dhaka hour, freezes, analyst verdicts, INTERNAL credits | done, tested |
-| All built-in facts and all 40+ features of the keyword table | done, tested |
+| All built-in facts and all 49 features of the keyword table | done, checked one by one against the spec |
 | Rule evaluator (operators, missing values, strict types, NFC + case folding) | done, tested |
-| English → rule compiler, step 1: **rule-based parser, no AI** (`app/compiler/rulebased.py`) | done: all 229 test texts; Night 0 40/40 with no key and no seed cache; 83–84% on unseen wording (first try) |
-| English → rule compiler, step 2: LLM fallback for texts the parser refuses | done: 20/20 corpus via OpenRouter `deepseek/deepseek-v4.1-flash-1017`; used only if `OPENAI_API_KEY` is set |
-| Night 0 replay | 40/40 checks, also with 25 nights running at once |
+| English → rule, step 1: **rule-based parser, no AI** (`app/compiler/rulebased.py`) | 255/255 known-answer texts, 1474/1474 reworded variants, 1390 meaning-changing mutations with 0 wrong |
+| English → rule, step 2: LLM fallback for the texts the parser refuses | 21/21 corpus via OpenRouter `deepseek/deepseek-v4.1-flash-1017`; used only if `OPENAI_API_KEY` is set |
+| Night 0 replay | 40/40 checks, also with 40 nights at once, shuffled, with duplicates |
+| Robustness (`stress/robustness.py`) | 0 failures: lost events, races, 2000 corrupted events, raw HTTP abuse, 3000 sessions |
 
 ## Tech stack, AI tools and credits
 
@@ -35,32 +36,41 @@ decision for each one. It runs the bank's fraud rules, which arrive as spoken En
   (`deepseek/deepseek-v4.1-flash-1017`) through **OpenRouter**, an OpenAI-compatible chat API, and only when
   `OPENAI_API_KEY` is set. The LLM translates the *condition* only. Code reads the outcome words, checks the
   LLM's output, and does everything else: ordering, balances, features, decisions.
-* **AI coding assistant:** **Claude Code** (Anthropic), used to write code, tests and documentation.
-  *Team: add any other assistants you used.*
+* **AI coding assistant:** **Claude Code** (Anthropic), used by the team to write code, tests, test corpora and
+  documentation. Every team member reviewed and can explain the code.
 * **Contest material:** the worked examples in `app/compiler/prompt.py` and the translations in
   `rule_cache.seed.json` are the practice-night (Night 0) rules and the compiled forms given in the organisers'
   *Night Watch Rule Language* document §1.7. Hidden nights use other rule texts, so these only serve as examples
   and test fixtures.
-* **Deployed commit:** `<fill in the commit hash of the deployed version>`
+* **Deployed commit:** the hash given in the submission form.
 
 ## Run locally
 
 ```bash
 uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements-dev.txt
-# settings go in night-watch/.env (gitignored), or in real environment variables:
+# optional LLM fallback: settings in night-watch/.env (gitignored) or real environment variables:
 #   OPENAI_BASE_URL=https://openrouter.ai/api/v1  OPENAI_MODEL=deepseek/deepseek-v4.1-flash-1017  OPENAI_API_KEY=sk-or-...
 # without a key, the rule-based parser translates everything it can; texts it refuses never match
 .venv/bin/python -m uvicorn app.main:app --port 8000 --workers 1
 ```
 
+Deploy with the `Dockerfile` or `Procfile`: **one** instance, **one** worker (all state is in memory), always on.
+
 ## Test
 
 ```bash
-.venv/bin/python -m pytest -q tests                                                  # 27 unit/integration tests
+.venv/bin/python -m pytest -q tests stress/test_engine_stress.py stress/test_parser_guards.py   # 398 tests
 python3 -I scripts/replay_night.py ../problems/Night_Watch_Night_0.json --url http://127.0.0.1:8000 -v
-OPENAI_API_KEY=sk-... .venv/bin/python scripts/compile_check.py --repeat 3           # LLM translation accuracy
-OPENAI_API_KEY=sk-... .venv/bin/python scripts/compile_check.py --text "If the amount is ..."
+.venv/bin/python stress/robustness.py --url http://127.0.0.1:8000      # black-box attack on a running server
+.venv/bin/python stress/paraphrase_fuzz.py                             # parser: meaning-preserving rewordings
+.venv/bin/python stress/audit/mutate.py                                # parser: meaning-changing mutations
+.venv/bin/python stress/audit/probes.py                                # parser: targeted probes
+.venv/bin/python stress/probe.py "If the amount is ..."                # what one text compiles to
+OPENAI_API_KEY=sk-... .venv/bin/python scripts/compile_check.py --repeat 3   # LLM translation accuracy
 ```
+
+Test reports: `stress/PARSER_REVIEW.md`, `stress/AUDIT_BUGS.md` (parser audits), `LLM_TEST_REPORT.md` (LLM runs),
+`stress/FINDINGS.md` (engine stress tests).
 
 ## How it works
 
@@ -71,20 +81,21 @@ app/session.py       one night: sequencer (pending buffer + gap timer), ledger, 
 app/rules.py         condition evaluation, combining matched rules into one decision
 app/facts.py         event.* / built-in facts
 app/features.py      every f.* feature, written out exactly from the keyword table
-app/compiler/        English -> rule: prompt.py (keyword table + conventions + examples), compile.py
+app/compiler/        English -> rule: rulebased.py (parser), compile.py (guards, cache, LLM fallback), prompt.py
 rule_cache.seed.json verified translations (exact text -> rule), loaded at start-up
 ```
 
 * **Ordering.** Events of a night are processed strictly in `seq` order, one at a time, inside a single asyncio
   process. That makes rushes on one account safe without locks. An event that arrives early waits, with its
-  HTTP request held open, until the missing seq arrives or `gap_timeout_ms` passes. Then the missing seq is
-  given up, and a late copy of it gets `409 STALE_SEQ`.
+  HTTP request held open. A missing seq is given up `gap_timeout_ms` after the first later event arrived, so
+  all the gaps of one wave expire together (never one after another), even while an earlier event still waits
+  for its rules. A late copy of a given-up seq gets `409 STALE_SEQ`.
 * **Rules compile in the background.** `SESSION_START` and `RULES_UPDATE` are answered with ACK immediately,
   and compiling starts the moment the event arrives. Only a money event that reaches the rule engine waits for
-  the compile, up to about 7 s from its own arrival. Each rule is compiled in parallel, and results are cached
-  by exact text.
-* **Rule-based compiler (no AI).** Order for each text: exact-text cache, then `app/compiler/rulebased.py`,
-  then the LLM only if `OPENAI_API_KEY` is set, then the never-match fallback.
+  the compile, at most 6 s from its own arrival (measured: 6.0 s even with the LLM unreachable, under the 8 s
+  limit). Rules compile in parallel, and results are cached by exact text.
+* **English → rule.** Order for each text: exact-text cache, then the rule-based parser, then the LLM (only if
+  `OPENAI_API_KEY` is set), then the never-match fallback.
   * The outcome (decision, reason, freeze, stop) comes from the fixed outcome words (`parse_outcome`).
   * The lexer masks quoted values, the comparison phrases ("X or more", "at least", "is not equal to", "is one
     of these:"…), lists of event kinds, "counting this one" and the list headers. Then "both/and",
@@ -92,49 +103,25 @@ rule_cache.seed.json verified translations (exact text -> rule), loaded at start
   * A clause that describes history is turned into a *signature*: aggregation, event types, key, window,
     counting this one or not, and filter. The signature is matched against `app/features.py` `FEATURES`, so a
     window or combination the table doesn't define becomes an undefined (missing) fact automatically.
-  * Other clauses map to `event.*` and built-in facts by phrase.
-  * Tests: `tests/test_rulebased.py` (all corpora), `stress/run_corpus.py --compiler rb_adapter:compile_rule`, and
-    `stress/probe.py "<text>"` to see what one text compiles to.
+  * **Guards (`compile.py`): refuse rather than guess.** A parse is refused, and handed to the LLM, when the
+    text has a negation the parser does not handle, a comparison word outside the §1.7 set ("greater than",
+    "between"…), "unless", or when a compiled value cannot fit its fact's type (e.g. a number against a yes/no
+    fact). Age bands said as numbers ("aged at least 60") are mapped to the band values. A lint step checks that
+    every number and quoted value of the text is in the rule.
 
-## 🔴 Needs a human (in priority order)
+## Judgement calls (the documents leave these open)
 
-1. **API key: optional.** The rule-based parser translates first; the LLM is called only for a text the parser
-   refuses, and only if `OPENAI_API_KEY` is set. If you keep the key on the host: OpenRouter +
-   `deepseek/deepseek-v4.1-flash-1017`, 20/20 correct. **Top up the OpenRouter balance** (about $0.15 left; a
-   low balance causes `402` errors), keep it working until **14 Dec, 10 PM**, and don't rotate the key before then.
-2. **Try new phrasings.** Run `stress/probe.py "<text>"` on any wording you can think of, and add wrong ones to
-   `stress/hard_corpus.py` (parser) or `tests/rule_corpus.py` (both) with the expected rule. Facts & features
-   (18) plus Rule engine (14) depend on the translations.
-3. **Spec gap: several matched rules** (`app/rules.py`, `DECISION_MODE` / `REASONS_MODE`). The documents
-   don't say how two non-stop matches with different decisions combine. The current default is that the most
-   severe decision wins (DECLINE > HOLD > APPROVE), and reason codes come from all matched rules, in evaluation
-   order, de-duplicated, with NONE dropped. Ask the organizers if you can; each option can be switched with an
-   environment variable.
-4. **Hosting.** Requirements:
-   * a public HTTPS URL;
-   * **one** instance and **one** worker (state is in memory);
-   * **never sleeps** (a free tier that spins down after inactivity will time out mid-evaluation);
-   * up and **unchanged until 14 Dec, 10 PM** (rulebook §3.1: any change after the deadline sets the score to zero).
-   * not a localhost link or an expiring tunnel.
-
-   The Dockerfile works on Render (paid Starter), Railway, Fly.io (`min_machines_running = 1`), or a small VPS.
-   After deploying, run `replay_night.py` against the public URL.
-5. **Submission** before 10:00 PM, by the team leader:
-   * the public HTTPS base URL;
-   * the GitHub repo link and the **commit hash of the deployed version**;
-   * the explanation video, if the form asks for it.
-
-   Keep the repo private until 22:00, then make it public or share it with the organisers.
-
-## 🟡 Judgement calls already made (review if time allows)
-
+* **Several matched rules** (`app/rules.py`). The most severe decision wins (DECLINE > HOLD > APPROVE); reason
+  codes come from all matched rules in evaluation order, de-duplicated, with NONE dropped when another code is
+  present. Both choices can be switched with `DECISION_MODE` / `REASONS_MODE`.
 * **Compile failure → never 422** (`app/session.py`). A rule that fails to compile keeps its previous
-  translation (same id), or otherwise never matches. The answer is still ACK, because 422 is never the expected
-  answer.
-* **Duplicate detection** ignores `received_at` (a re-delivery may carry a new receive time); any other
-  difference gives `PAYLOAD_MISMATCH`.
-* **Gap timeout.** After one timeout, every missing seq below the lowest waiting event is given up together,
-  so several lost events in a row don't add up past the 8 s limit.
+  translation (same id), or otherwise never matches, and keeps retrying in the background. The answer is still
+  ACK, because 422 is never the expected answer.
+* **Duplicates.** `received_at` and fields the spec does not list for the event type are ignored, and a memo
+  that is absent equals a memo that is null; any other difference gives `PAYLOAD_MISMATCH`.
+* **Unlisted fields** ("may appear on any event. Ignore them.") are dropped before anything reads the event, so a
+  stray `amount` on a LOGIN never reaches a feature.
 * **Validation extras.** These return `INVALID_FIELD`: negative day counts, `received_at` earlier than `ts`,
   an empty `session_id`, and `seq` < 1.
 * **`event.*` paths** outside the keyword table (e.g. `event.ts`, `event.seq`) count as missing.
+* **Paths.** `/decide/` and `//decide` are served as `/decide`, in case the base URL is used with a trailing slash.

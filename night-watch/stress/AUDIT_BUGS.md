@@ -1,4 +1,4 @@
-g# Parser and engine audit: bugs found (10 Dec, ~20:45)
+# Parser and engine audit: bugs found (10 Dec, ~20:45)
 
 Tested against `main` at `d9b5c67`, rule-based path only (no LLM key), through the production compile path
 (`RuleCompiler.compile_text`, lint gate on, cache cleared). No code was changed.
@@ -115,5 +115,20 @@ event's arrival) tested in a separate worktree: worst 1.52 s, 493 tests pass. No
 * `probes.py`, `probes2.py`: the targeted probes above (field wording, negation, anaphora, comparison synonyms,
   booleans, typed values, structure). Rerun after fixing: every WRONG should become OK or REFUSED.
 
-The scripts point at this worktree's path (`NW = …` at the top of `coverage.py` and `mutate.py`); change it to
-your own `night-watch` folder.
+Put the folder at `night-watch/stress/audit/` (they find the repo from their own location; no path to edit) and
+run from `night-watch/`:
+
+```
+python stress/audit/coverage.py     # coverage table
+python stress/audit/mutate.py       # expect: every row 0 WRONG, 0 IGNORED
+python stress/audit/probes.py       # expect: no WRONG lines; REVIEW lines are for eyeballing
+python stress/audit/probes2.py      # structure / outcome probes, for eyeballing
+```
+
+They need the corpora already in the repo (`stress/hard_corpus.py`, `stress/blind*_corpus.py`,
+`tests/rule_corpus.py`, `tests/rule_canon.py`) and no API key (unset `OPENAI_API_KEY` to test the parser alone).
+`probes.py` marks a case WRONG by comparing with the expected rule written in the file; after the fixes, a case
+that is now refused shows as REFUSED, which is the intended safe result.
+
+**Engine bug update:** the teammate already fixed the gap-timeout bug with a different change in `session.py`.
+Do NOT also apply the `engine-stress` worktree fix: both edit the same code.

@@ -728,7 +728,8 @@ def resolve(subj, op, value, filt, store, last_fact):
         return out("txn.hour")
     if has(s, r"\b(?:home|usual) (?:city|district|place|area|location|geo)|\bhome geo|\bat home\b|"
               r"\bcustomer's home\b|\btheir home\b"):
-        if op is not None and isinstance(value, tuple) and value[0] in ("Q", "S") and \
+        # a quoted value, or a list of them ("is none of these: "Dhaka", "Khulna""): the home city itself
+        if op is not None and ((isinstance(value, tuple) and value[0] in ("Q", "S")) or isinstance(value, list)) and \
                 not has(s, r"\bwhether\b|\bmade (?:in|from|at)\b|\bdone (?:in|from|at)\b|\bhappened (?:in|at)\b"):
             return out("event.customer.home_geo")
         neg = has(s, r"\bother than\b|\boutside\b|\bnot in\b|\baway from\b|\bnot (?:made |done )?(?:in|from|at)\b|"
@@ -795,7 +796,7 @@ def resolve(subj, op, value, filt, store, last_fact):
         return out("event.merchant.id")
     if has(s, r"biller|kind of bill|type of bill|bill category|bill is for|bill (?:was )?for"):
         return out("event.biller_category")
-    if has(s, r"beneficiar|saved payee|added payee"):
+    if has(s, r"beneficiar|saved payee|added payee|saved as an? payee|added as an? payee"):
         if has(s, r"\bbank\b"):
             return out("event.beneficiary.bank")
         if has(s, r"\bname\b"):
@@ -829,7 +830,7 @@ def resolve(subj, op, value, filt, store, last_fact):
         return out("event.old_device_id")
     if has(s, r"new device|device after"):
         return out("event.new_device_id")
-    if has(s, r"\bmethod\b|reset by|reset through|reset via"):
+    if has(s, r"\bmethod\b|reset by|reset through|reset via|\bhow (?:the |their |the customer's )?password was reset"):
         return out("event.method")
     if has(s, r"\bdevice\b|\bphone\b"):
         return out("event.device_id")
@@ -844,7 +845,8 @@ def resolve(subj, op, value, filt, store, last_fact):
         return out("event.type")
     if has(s, r"customer(?:'s)? (?:id|identifier)|\bthe customer is\b") and op is not None:
         return out("event.customer.id")
-    if has(s, r"account(?:'s)? (?:id|identifier)|\bthe account is\b|account number") and op is not None:
+    if has(s, r"account(?:'s)? (?:id|identifier)|\bthe account is\b|account number|\bown account\b|"
+              r"\baccount at the bank\b") and op is not None:  # keyword table: "The customer's own account at the bank"
         return out("event.account_id")
     ks = kinds_in(s) + [k for m in re.finditer(r"⟦k (\d+)⟧", s) for k in store[int(m.group(1))]]
     if ks and has(s, r"\b(?:it|this|the event|this event)\b|\bis an?\b|\bit's\b"):
