@@ -124,6 +124,7 @@ CASES = [
 @pytest.mark.parametrize("cond,expected", CASES, ids=[c[0][:60] for c in CASES])
 def test_rule_based_path(cond, expected):
     comp = RuleCompiler(use_llm=False)
+    comp.cache.clear()  # test the parser, not a translation cached by an earlier live run
 
     async def go():
         return await comp.compile_text("If " + cond + TAIL, 0)

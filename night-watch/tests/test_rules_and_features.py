@@ -48,7 +48,14 @@ def test_combine_default_and_severity():
     assert combine([], d) == ("APPROVE", ["NONE"])
     m = [{"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER"}, {"decision": "DECLINE", "reason": "MULE_ACTIVITY"},
          {"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER"}]
-    assert combine(m, d) == ("DECLINE", ["ACCOUNT_TAKEOVER", "MULE_ACTIVITY"])
+    # organizer clarification: reasons only from matched rules whose decision is the winning one
+    assert combine(m, d) == ("DECLINE", ["MULE_ACTIVITY"])
+    m2 = [{"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER"}, {"decision": "APPROVE", "reason": "NONE"},
+          {"decision": "HOLD", "reason": "MULE_ACTIVITY"}]
+    assert combine(m2, d) == ("HOLD", ["ACCOUNT_TAKEOVER", "MULE_ACTIVITY"])
+    m3 = [{"decision": "HOLD", "reason": "NONE"}, {"decision": "HOLD", "reason": "CARD_TESTING"}]
+    assert combine(m3, d) == ("HOLD", ["CARD_TESTING"])  # NONE left out when there are other codes
+    assert combine([{"decision": "APPROVE", "reason": "NONE"}], d) == ("APPROVE", ["NONE"])
 
 
 # ---------------------------------------------------------------- features

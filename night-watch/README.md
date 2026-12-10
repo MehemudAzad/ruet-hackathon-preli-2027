@@ -109,16 +109,16 @@ rule_cache.seed.json verified translations (exact text -> rule), loaded at start
     fact). Age bands said as numbers ("aged at least 60") are mapped to the band values. A lint step checks that
     every number and quoted value of the text is in the rule.
 
-## Judgement calls (the documents leave these open)
+## Judgement calls and organizer clarifications
 
-* **Several matched rules** (`app/rules.py`). The most severe decision wins (DECLINE > HOLD > APPROVE); reason
-  codes come from all matched rules in evaluation order, de-duplicated, with NONE dropped when another code is
-  present. Both choices can be switched with `DECISION_MODE` / `REASONS_MODE`.
+* **Several matched rules** (`app/rules.py`), as clarified by the organizers on 10 Dec: the strictest decision
+  wins (DECLINE > HOLD > APPROVE); reason codes come only from the matched rules whose decision is the winning one,
+  in evaluation order, de-duplicated, with NONE left out when there are other codes.
 * **Compile failure → never 422** (`app/session.py`). A rule that fails to compile keeps its previous
   translation (same id), or otherwise never matches, and keeps retrying in the background. The answer is still
   ACK, because 422 is never the expected answer.
-* **Duplicates.** `received_at` and fields the spec does not list for the event type are ignored, and a memo
-  that is absent equals a memo that is null; any other difference gives `PAYLOAD_MISMATCH`.
+* **Duplicates**, as clarified by the organizers: the same session_id, seq and payload, except that `received_at`
+  may differ; any other difference gives `PAYLOAD_MISMATCH`.
 * **Unlisted fields** ("may appear on any event. Ignore them.") are dropped before anything reads the event, so a
   stray `amount` on a LOGIN never reaches a feature.
 * **Validation extras.** These return `INVALID_FIELD`: negative day counts, `received_at` earlier than `ts`,

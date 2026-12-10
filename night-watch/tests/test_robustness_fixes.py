@@ -78,20 +78,23 @@ def test_unlisted_geo_on_card_payment_is_ignored():
     run(go())
 
 
-def test_duplicate_with_unlisted_field_or_null_memo_is_a_duplicate():
+def test_duplicate_is_same_payload_except_received_at():
+    """Organizer clarification (10 Dec 20:31): same session_id, seq and payload, except received_at may differ."""
     async def go():
         n = Night()
         async with client() as c:
             await send(c, n.start())
-            tr = n.transfer(1, 100)  # memo None
+            tr = n.transfer(1, 100)
             first = await send(c, tr)
             assert first[0] == 200
-            assert await send(c, {**tr, "trace_id": "abc"}) == first
-            no_memo = {k: v for k, v in tr.items() if k != "memo"}
-            assert await send(c, no_memo) == first
+            assert await send(c, {**tr, "received_at": ts_later(tr)}) == first
             assert await send(c, {**tr, "memo": "different"}) == (409, {"error": "PAYLOAD_MISMATCH"})
             assert await send(c, {**tr, "amount": 101}) == (409, {"error": "PAYLOAD_MISMATCH"})
     run(go())
+
+
+def ts_later(ev):
+    return ev["ts"][:-8] + "59+06:00"
 
 
 def test_trailing_slash_and_double_slash_paths():

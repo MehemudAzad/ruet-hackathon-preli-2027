@@ -58,12 +58,9 @@ def listed_only(ev: dict) -> dict:
 
 
 def fingerprint(ev: dict) -> str:
-    # 🟡 JUDGEMENT: received_at is excluded, since a re-delivery may carry a new receive time; unlisted fields are
-    # ignored (§7.2), and memo absent == memo null (§7.3 "may be absent or null").
-    fp = {k: v for k, v in listed_only(ev).items() if k != "received_at"}
-    if fp.get("memo", 0) is None:
-        del fp["memo"]
-    return json.dumps(fp, sort_keys=True, ensure_ascii=False)
+    # Organizer clarification (Discord, 10 Dec 20:31): "A duplicate has the same session_id, seq, and payload, except
+    # that received_at may differ." -> every field but received_at is compared.
+    return json.dumps({k: v for k, v in ev.items() if k != "received_at"}, sort_keys=True, ensure_ascii=False)
 
 
 def _never() -> dict:

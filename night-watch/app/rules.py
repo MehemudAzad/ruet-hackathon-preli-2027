@@ -72,8 +72,10 @@ def leaf_facts(cond: dict, out: list[str]) -> list[str]:
 
 # ---------------------------------------------------------------------------
 # 🔴 HUMAN DECISION (spec gap): how several matched rules become one answer.
-# Neither document says what happens when two non-stop rules match with different
-# decisions, nor how reason_codes are built from several matched rules.
+# Neither document says what happens when two non-stop rules match with different decisions, nor how reason_codes
+# are built from several matched rules. Organizer clarification (Discord, 10 Dec 20:31 / 21:06): the strictest
+# decision wins (DECLINE > HOLD > APPROVE); reason_codes come ONLY from matched rules whose decision is the winning
+# one; NONE is left out when there are other codes. The defaults below follow that.
 #   DECISION_MODE  = "severity" -> the most severe matched decision wins (DECLINE > HOLD > APPROVE).
 #                                  Step 6 ("any matched DECLINE rule has freeze") reads this way.
 #                    "first"    -> the first matched rule (in evaluation order) decides.
@@ -83,7 +85,7 @@ def leaf_facts(cond: dict, out: list[str]) -> list[str]:
 # Override with environment variables of the same names.
 # ---------------------------------------------------------------------------
 DECISION_MODE = os.environ.get("DECISION_MODE", "severity")
-REASONS_MODE = os.environ.get("REASONS_MODE", "all")
+REASONS_MODE = os.environ.get("REASONS_MODE", "decisive")
 REASONS_DEDUP = os.environ.get("REASONS_DEDUP", "1") == "1"
 REASONS_DROP_NONE = os.environ.get("REASONS_DROP_NONE", "1") == "1"
 
