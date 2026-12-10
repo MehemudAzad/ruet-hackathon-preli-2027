@@ -20,6 +20,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 from app.compiler.compile import RuleCompiler  # noqa: E402
 from app.facts import ALL_KEYWORDS  # noqa: E402
 
+RuleCompiler._persist = lambda self, text, rule: None  # test runs must never write the server's runtime cache
+
 
 def canon(c):
     if "all" in c or "any" in c:
@@ -59,9 +61,10 @@ async def main():
 
     ok = 0
     total = 0
+    slowest = 0.0
+    comp = RuleCompiler(use_llm=True)  # one warm HTTP client, like the server
     for text, expected in CORPUS:
         for _ in range(args.repeat):
-            comp = RuleCompiler(use_llm=True)
             comp.cache.clear()
             total += 1
             t0 = time.monotonic()
@@ -71,6 +74,7 @@ async def main():
                 print(f"[ERROR] {e}\n   {text[:110]}")
                 continue
             secs = time.monotonic() - t0
+            slowest = max(slowest, secs)
             if canon_rule(got) == canon_rule(expected):
                 ok += 1
                 print(f"[ OK ] {secs:4.1f}s {text[:100]}")
@@ -78,7 +82,7 @@ async def main():
                 print(f"[DIFF] {secs:4.1f}s {text[:100]}")
                 print("   expected:", json.dumps(canon_rule(expected), ensure_ascii=False))
                 print("   got:     ", json.dumps(canon_rule(got), ensure_ascii=False))
-    print(f"\n{ok}/{total} translations correct")
+    print(f"\n{ok}/{total} translations correct; slowest {slowest:.1f}s")
 
 
 if __name__ == "__main__":

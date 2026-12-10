@@ -16,22 +16,24 @@ decision for each one. It runs the bank's fraud rules, which arrive as spoken En
 | Balances, holds, hold capacity per Dhaka hour, freezes, analyst verdicts, INTERNAL credits | done, tested |
 | All built-in facts and all 40+ features of the keyword table | done, tested |
 | Rule evaluator (operators, missing values, strict types, NFC + case folding) | done, tested |
-| English → rule compiler (LLM + fixed-word outcome parser + lint + cache) | built; **LLM path not yet run, needs your API key** |
+| English → rule compiler (LLM + fixed-word outcome parser + lint + cache) | done: 20/20 corpus via OpenRouter `deepseek/deepseek-v4.1-flash-1017`; Night 0 compiled live: 40/40 |
 | Night 0 replay | 40/40 checks, also with 25 nights running at once |
 
 ## Run locally
 
 ```bash
 uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements-dev.txt
-export OPENAI_API_KEY=sk-...            # without it, only texts already in rule_cache.seed.json compile
+# settings go in night-watch/.env (gitignored), or in real environment variables:
+#   OPENAI_BASE_URL=https://openrouter.ai/api/v1  OPENAI_MODEL=deepseek/deepseek-v4.1-flash-1017  OPENAI_API_KEY=sk-or-...
+# without a key, only texts already in rule_cache.seed.json compile
 .venv/bin/python -m uvicorn app.main:app --port 8000 --workers 1
 ```
 
 ## Test
 
 ```bash
-.venv/bin/python -m pytest -q tests                                                  # 26 unit/integration tests
-python3 -I scripts/replay_night.py ../Night_Watch_Night_0.json --url http://127.0.0.1:8000 -v
+.venv/bin/python -m pytest -q tests                                                  # 27 unit/integration tests
+python3 -I scripts/replay_night.py ../problems/Night_Watch_Night_0.json --url http://127.0.0.1:8000 -v
 OPENAI_API_KEY=sk-... .venv/bin/python scripts/compile_check.py --repeat 3           # LLM translation accuracy
 OPENAI_API_KEY=sk-... .venv/bin/python scripts/compile_check.py --text "If the amount is ..."
 ```

@@ -21,7 +21,10 @@ ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "action
 
 # Time budgets (seconds). The grader's per-request limit is 8 s.
 COMPILE_BUDGET_S = float(os.environ.get("COMPILE_BUDGET_S", "7.0"))  # from the ruleset event's arrival
-RULE_WAIT_S = float(os.environ.get("RULE_WAIT_S", "7.3"))  # a money event waits for rules at most this long
+# A money event waits for its ruleset's compile at most this long (from its own arrival), then uses what is ready
+# (rules not ready yet keep their previous translation). 6 s leaves room under the grader's 8 s for network time.
+RULE_WAIT_S = float(os.environ.get("RULE_WAIT_S", "6.0"))
+LATE_RETRIES = int(os.environ.get("LATE_RETRIES", "8"))  # background retries for a rule that missed its deadline
 
 
 def fingerprint(ev: dict) -> str:
@@ -55,10 +58,29 @@ class Ruleset:
         try:
             rule = await compiler.compile_text(meta.get("text", ""), self.deadline)
         except Exception as e:  # CompileError, network, anything: fall back, never 422
-            log.warning("rule %s failed to compile: %s", rid, e)
+            log.warning("rule %s failed to compile in time: %r", rid, e)
             self.failed.append(rid)
             rule = self._fallback(rid)
+            asyncio.ensure_future(self._late_compile(compiler, meta))
         self.done[rid] = rule
+
+    async def _late_compile(self, compiler: RuleCompiler, meta: dict):
+        """Keep retrying a rule that missed its deadline (e.g. an API outage); use it as soon as it compiles."""
+        rid = meta.get("id")
+        for attempt in range(LATE_RETRIES):
+            await asyncio.sleep(min(2 ** attempt, 10))
+            try:
+                rule = await compiler.compile_text(meta.get("text", ""), time.monotonic() + 20)
+            except Exception as e:
+                log.warning("late compile of rule %s, attempt %d failed: %r", rid, attempt + 1, e)
+                continue
+            self.done[rid] = rule
+            if rid in self.failed:
+                self.failed.remove(rid)
+            if self._ordered is not None:
+                self._build()
+            log.info("rule %s compiled late; in force from now on", rid)
+            return
 
     def _fallback(self, rid) -> dict:
         # 🔴 HUMAN DECISION: on a compile failure we keep this rule id's previous translation if the last

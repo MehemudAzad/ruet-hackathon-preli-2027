@@ -33,6 +33,12 @@ OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
 # 🔴 HUMAN: pick the model. Needs to be accurate AND answer one rule in ~1-3 s.
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1")
 LLM_TIMEOUT_S = float(os.environ.get("LLM_TIMEOUT_S", "6.0"))
+HEDGE_AFTER_S = float(os.environ.get("HEDGE_AFTER_S", "2.5"))  # send a backup copy of a slow LLM request
+# Caps the answer length. A translation is ~150-400 tokens; the cap also stops OpenRouter from reserving the
+# worst-case cost of a huge answer against the balance (the cause of 402 Payment Required on a low balance).
+LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "1000"))
+# OpenRouter only: route each request to the fastest provider of the model ("" disables).
+OPENROUTER_SORT = os.environ.get("OPENROUTER_PROVIDER_SORT", "latency")
 
 
 class CompileError(Exception):
@@ -248,6 +254,8 @@ class RuleCompiler:
                 base_url=OPENAI_BASE_URL,
                 headers={"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY', '')}"},
                 timeout=httpx.Timeout(LLM_TIMEOUT_S, connect=3.0),
+                # keep TLS connections open between rulesets (httpx closes idle ones after 5 s by default)
+                limits=httpx.Limits(max_connections=50, max_keepalive_connections=20, keepalive_expiry=300),
             )
         return self._client
 
@@ -259,6 +267,26 @@ class RuleCompiler:
         msgs.append({"role": "user", "content": text})
         return msgs
 
+    async def _chat_hedged(self, messages: list[dict], timeout: float) -> str:
+        """Send the request; if no answer after HEDGE_AFTER_S, send a second copy and take whichever answers first."""
+        first = asyncio.ensure_future(self._chat(messages, timeout))
+        done, _ = await asyncio.wait({first}, timeout=min(HEDGE_AFTER_S, timeout))
+        if done or timeout - HEDGE_AFTER_S < 1.0:
+            return await first
+        tasks = {first, asyncio.ensure_future(self._chat(messages, timeout - HEDGE_AFTER_S))}
+        error: BaseException | None = None
+        try:
+            while tasks:
+                done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    if t.exception() is None:
+                        return t.result()
+                    error = t.exception()
+            raise error  # both copies failed
+        finally:
+            for t in tasks:
+                t.cancel()
+
     async def _chat(self, messages: list[dict], timeout: float) -> str:
         payload = {
             "model": OPENAI_MODEL,
@@ -266,8 +294,13 @@ class RuleCompiler:
             "response_format": {"type": "json_object"},
             "seed": 7,
         }
-        if not OPENAI_MODEL.startswith(("o1", "o3", "o4", "gpt-5")):
+        if OPENAI_MODEL.startswith(("o1", "o3", "o4", "gpt-5")):  # OpenAI reasoning models
+            payload["max_completion_tokens"] = max(LLM_MAX_TOKENS, 4000)
+        else:
             payload["temperature"] = 0
+            payload["max_tokens"] = LLM_MAX_TOKENS
+        if OPENROUTER_SORT and "openrouter.ai" in OPENAI_BASE_URL:
+            payload["provider"] = {"sort": OPENROUTER_SORT}
         r = await self._client_get().post("/chat/completions", json=payload, timeout=timeout)
         if r.status_code == 400 and "temperature" in r.text and "temperature" in payload:
             payload.pop("temperature")
@@ -284,7 +317,7 @@ class RuleCompiler:
                 break
             content = None
             try:
-                content = await self._chat(messages, timeout=min(LLM_TIMEOUT_S, remaining))
+                content = await self._chat_hedged(messages, timeout=min(LLM_TIMEOUT_S, remaining))
                 rule = self._finalize(text, json.loads(content))
             except (CompileError, json.JSONDecodeError, KeyError, TypeError) as e:
                 last_err = e
@@ -296,7 +329,7 @@ class RuleCompiler:
                 continue
             except Exception as e:  # network / API error
                 last_err = e
-                log.warning("LLM call failed (attempt %d): %s", attempt + 1, e)
+                log.warning("LLM call failed (attempt %d): %r", attempt + 1, e)
                 continue
             problems = lint(text, rule["when"])
             if not problems:
@@ -312,4 +345,4 @@ class RuleCompiler:
             ]
         if best is not None:
             return best
-        raise CompileError(f"LLM compile failed: {last_err}")
+        raise CompileError(f"LLM compile failed: {last_err!r}")
