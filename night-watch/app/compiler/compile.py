@@ -22,6 +22,7 @@ import httpx
 from ..facts import ALL_KEYWORDS
 from ..rules import DECISIONS, OPS, REASONS
 from .prompt import EXAMPLES, SYSTEM_PROMPT
+from .rulebased import compile_when
 
 log = logging.getLogger("nightwatch.compiler")
 
@@ -69,13 +70,20 @@ def parse_outcome(text: str) -> dict:
     """Fields of the outcome that can be read unambiguously from the fixed words; others are left out."""
     t = _QUOTED.sub(" ", text).lower().replace("’", "'")
     out: dict = {}
-    decisions = set()
-    if re.search(r"\bapprov(e|es|ed|ing)\b", t):
-        decisions.add("APPROVE")
-    if re.search(r"\b(hold|holds|holding)\b", t):
-        decisions.add("HOLD")
-    if re.search(r"\bdeclin(e|es|ed|ing)\b", t):
-        decisions.add("DECLINE")
+    # the outcome is said as "approve it" / "hold it" / "decline it"; prefer that form, so that "any one of these
+    # holds:" or "the account holds" inside a condition can't be taken for the decision
+    decisions = {w.upper().replace("APPROV", "APPROVE").replace("DECLIN", "DECLINE")
+                 for w in re.findall(r"\b(approv|hold|declin)(?:e|ing)?\s+(?:it|this|the (?:payment|transfer|event))\b", t)}
+    decisions = {"APPROVE" if d.startswith("APPROV") else "DECLINE" if d.startswith("DECLIN") else "HOLD"
+                 for d in decisions}
+    if len(decisions) != 1:
+        decisions = set()
+        if re.search(r"\bapprov(e|es|ed|ing)\b", t):
+            decisions.add("APPROVE")
+        if re.search(r"\b(hold|holding)\b", t):
+            decisions.add("HOLD")
+        if re.search(r"\bdeclin(e|es|ed|ing)\b", t):
+            decisions.add("DECLINE")
     if len(decisions) == 1:
         out["decision"] = decisions.pop()
     reasons = {code for phrase, code in _REASON_PHRASES.items() if phrase in t}
@@ -224,8 +232,17 @@ class RuleCompiler:
             return self.cache[text]
         if text in self.inflight:
             return await asyncio.shield(self.inflight[text])
+        try:  # deterministic compiler first: no network, same answer every time
+            rule = self._finalize(text, {"when": compile_when(text)})
+            lost = [p for p in lint(text, rule["when"]) if "not a keyword" not in p]
+            if lost:  # a value of the text is missing from the rule: certainly a misparse, don't run it
+                raise CompileError("; ".join(lost))
+            self.cache[text] = rule
+            return rule
+        except Exception as e:  # RuleParseError, CompileError (outcome words unreadable), anything else
+            log.warning("rule-based compile failed for %r: %s", text[:100], e)
         if not self.use_llm:
-            raise CompileError("text not in cache and no LLM configured")
+            raise CompileError("rule-based compile failed and no LLM configured")
         fut = asyncio.get_running_loop().create_future()
         self.inflight[text] = fut
         try:

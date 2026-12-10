@@ -16,7 +16,7 @@ decision for each one. It runs the bank's fraud rules, which arrive as spoken En
 | Balances, holds, hold capacity per Dhaka hour, freezes, analyst verdicts, INTERNAL credits | done, tested |
 | All built-in facts and all 40+ features of the keyword table | done, tested |
 | Rule evaluator (operators, missing values, strict types, NFC + case folding) | done, tested |
-| English → rule compiler (LLM + fixed-word outcome parser + lint + cache) | built; **LLM path not yet run, needs your API key** |
+| English → rule compiler: **rule-based, no AI** (`app/compiler/rulebased.py`); LLM only as an optional fallback | done; 89/89 corpus texts, Night 0 40/40 with no key and no seed cache |
 | Night 0 replay | 40/40 checks, also with 25 nights running at once |
 
 ## Run locally
@@ -57,21 +57,26 @@ rule_cache.seed.json verified translations (exact text -> rule), loaded at start
   and compiling starts the moment the event arrives. Only a money event that reaches the rule engine waits for
   the compile, up to about 7 s from its own arrival. Each rule is compiled in parallel, and results are cached
   by exact text.
-* **Compiler safety net.** The outcome (decision, reason, freeze, stop) is read from the fixed outcome words
-  without the LLM. The LLM's condition is then checked: every number and every quoted string in the text must
-  appear in the rule, and every fact must be a keyword or an explicit `undefined:`. If not, the LLM gets one
-  retry with the problem explained. Names that mean exactly the same feature are mapped to the right keyword
-  (`f.failed_logins_25m` → `f.failed_25m`).
+* **Rule-based compiler (no AI).** Order for each text: exact-text cache, then `app/compiler/rulebased.py`,
+  then the LLM only if `OPENAI_API_KEY` is set, then the never-match fallback.
+  * The outcome (decision, reason, freeze, stop) comes from the fixed outcome words (`parse_outcome`).
+  * The lexer masks quoted values, the comparison phrases ("X or more", "at least", "is not equal to", "is one
+    of these:"…), lists of event kinds, "counting this one" and the list headers. Then "both/and",
+    "either/or", "all of these:" and "it is not the case that" are parsed as an explicit tree.
+  * A clause that describes history is turned into a *signature*: aggregation, event types, key, window,
+    counting this one or not, and filter. The signature is matched against `app/features.py` `FEATURES`, so a
+    window or combination the table doesn't define becomes an undefined (missing) fact automatically.
+  * Other clauses map to `event.*` and built-in facts by phrase.
+  * Tests: `tests/test_rulebased.py` (all corpora), `stress/run_corpus.py --compiler rb_adapter:compile_rule`, and
+    `stress/probe.py "<text>"` to see what one text compiles to.
 
 ## 🔴 Needs a human (in priority order)
 
-1. **API key and model.** Set `OPENAI_API_KEY` (and optionally `OPENAI_MODEL`; the default is `gpt-4.1`) on
-   the host. Then run `scripts/compile_check.py --repeat 3`. Each rule must compile in about 1–3 s;
-   check the times it prints. Credits must last until **12 Dec, 10 PM**.
-2. **Prompt and corpus review.** `tests/rule_corpus.py` holds 20 rule texts with my expected translations.
-   Check them against the Rule Language PDF, then **add paraphrases** (outcome first/last, two sentences,
-   nested "either/or", lists, "is none of", undefined windows). Fix failures in `app/compiler/prompt.py`
-   (EXAMPLES / cardinal rules). Facts & features (18) plus Rule engine (14) depend on this step.
+1. **No API key is needed.** If you add one anyway, the LLM is used only for texts the rule-based compiler
+   can't parse.
+2. **Try new phrasings.** Run `stress/probe.py "<text>"` on any wording you can think of, and add the wrong
+   ones to `stress/hard_corpus.py` with the expected rule. Facts & features (18) plus Rule engine (14) depend on
+   the translations.
 3. **Spec gap: several matched rules** (`app/rules.py`, `DECISION_MODE` / `REASONS_MODE`). The documents
    don't say how two non-stop matches with different decisions combine. The current default is that the most
    severe decision wins (DECLINE > HOLD > APPROVE), and reason codes come from all matched rules, in evaluation
