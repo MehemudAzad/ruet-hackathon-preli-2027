@@ -18,29 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 from app.compiler.compile import RuleCompiler  # noqa: E402
-from app.facts import ALL_KEYWORDS  # noqa: E402
+from rule_canon import canon_rule  # noqa: E402
 
 RuleCompiler._persist = lambda self, text, rule: None  # test runs must never write the server's runtime cache
-
-
-def canon(c):
-    if "all" in c or "any" in c:
-        k = "all" if "all" in c else "any"
-        kids = []
-        for x in c[k]:
-            x = canon(x)
-            kids.extend(x[k] if k in x else [x])  # flatten same-kind nesting
-        if len(kids) == 1:
-            return kids[0]
-        return {k: sorted(kids, key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False))}
-    if "not" in c:
-        return {"not": canon(c["not"])}
-    fact = c["fact"] if c["fact"] in ALL_KEYWORDS else "undefined"
-    return {"fact": fact, "op": c["op"], "value": None if c["op"] == "is_missing" else c.get("value")}
-
-
-def canon_rule(r):
-    return {"when": canon(r["when"]), **{k: r[k] for k in ("decision", "reason", "freeze", "stop")}}
 
 
 async def main():

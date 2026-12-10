@@ -1,7 +1,21 @@
 # Night Watch: handover
 
-*As of 10 Dec, 19:15.* **Submissions lock at 22:00 tonight.** No commits or redeploys are allowed after that.
-The service must then stay up until **12 Dec, 22:00**.
+*As of 10 Dec, 19:45.* **Submissions lock at 22:00 tonight.**
+After that, the service must stay **up and unchanged until 14 Dec, 22:00**, when finalists are announced
+(rulebook §3.1). Any change to the deployment after the deadline, including an environment variable, sets the
+score to **zero**. Downtime scores zero on the tests that run during it.
+
+**Rulebook points that affect us:**
+* **Submission:** the hosted HTTPS link (no localhost or expiring tunnels), the GitHub repo link, and the
+  **commit hash of the deployed version**. The team leader submits.
+* **README:** must cover setup, tech stack, and the AI tools and libraries used. The README now has this
+  section; add any other AI assistants the team used.
+* **Repo:** keep it private during the round (it is private now). After 22:00, make it public or share it with
+  the organisers.
+* **Walkthrough:** every member must be able to explain the code. The organisers may call any team for a short
+  code walkthrough, so everyone should read the code map below.
+* **Ties:** ties go to more hidden tests passed, then to the **earlier submission**. Submit as soon as the
+  final version is deployed and checked; don't wait until 21:59.
 
 ## Where things stand
 
@@ -80,7 +94,7 @@ Markers in the code: 🔴 needs a human decision, 🟡 a judgement call already 
 | 2 | 🔴 **Corpus and prompt.** Check my 20 expected translations against the PDF. Add phrasings the desk could use (outcome first or last, two sentences, nested "either…or", "is none of", lists, undefined windows, typed values). Fix failures in `prompt.py`. | 40+ entries, all passing | A |
 | 3 | 🔴 **Spec gap.** Decide how two matching rules without "stop" combine (see below). Ask the organizers if possible. | A decision is made and set | C |
 | 4 | 🔴 **Deploy** (checklist below) | The public URL passes Night 0 with 40/40 | B |
-| 5 | 🔴 **Submit:** base URL, GitHub repo (public or shared with the organizers), explanation video. Read the *Participant Guidelines* PDF; it isn't in our folder. | The form is in before 22:00 | B + C |
+| 5 | 🔴 **Submit** (team leader): the HTTPS base URL, the repo link, the deployed commit hash (also fill it in the README), and the video if the form asks for it. After 22:00, make the repo public or share it with the organisers. | The form is in, as early as possible | B + C |
 | 6 | 🟡 Review the judgement calls listed below | Agreed, or changed with tests updated | C |
 | 7 | 🟡 Optional: write extra night files in the Night 0 format (verdicts, freezes, hold capacity, lost events) and replay them | — | anyone |
 
@@ -95,6 +109,10 @@ spec decision, the review and the video.
 * When a translation is wrong, add a *general* worked example to `EXAMPLES` in `prompt.py`, or add a sentence
   to the cardinal rules. Then rerun the whole corpus, so a fix for one rule doesn't break others.
 * Try one rule by itself: `scripts/compile_check.py --text "If the amount is ..."`.
+* **Testing a non-LLM parser** (any language): full instructions are in `PARSER_TESTING.md`. In short, the cases
+  are in `tests/translation_cases.json` (texts + expected rules). Write your parser's outputs as `{"<case id>": <rule>}` and run
+  `python3 scripts/translation_cases.py grade my_outputs.json`. After adding cases to `tests/rule_corpus.py`,
+  regenerate the JSON with `python3 scripts/translation_cases.py export tests/translation_cases.json`.
 * The decision, reason, freeze and stop are read from the fixed outcome words in code; the LLM's answer for
   them is ignored when that parse is unambiguous. So the LLM only has to get the *condition* right.
 * Time limits:
@@ -121,15 +139,18 @@ Switch without code changes using the `DECISION_MODE` (`severity` / `first`), `R
 ### Item 4: deploy checklist
 
 - [ ] **Exactly one instance, one worker.** All state is in memory, so never add workers or replicas.
-- [ ] **Always on.** A free tier that sleeps after inactivity will time out during the 48 h. Options: Render (paid),
+- [ ] **Always on.** A free tier that sleeps after inactivity will time out before 14 Dec, 22:00. Options: Render (paid),
       Railway, Fly.io with `min_machines_running = 1`, or a small VPS. The `Dockerfile` and `Procfile` are ready.
 - [ ] Public **HTTPS** base URL.
 - [ ] Set `OPENAI_BASE_URL`, `OPENAI_MODEL` and `OPENAI_API_KEY` as host environment variables (secrets). `.env`
       is not copied into the Docker image. **Never commit the key.**
 - [ ] `curl https://<url>/health` returns `{"status":"ok"}`.
 - [ ] `replay_night.py` against the public URL scores 40/40, and response times are well under 8 s.
-- [ ] API credits are enough for 48 h. Rules are only compiled on `SESSION_START` / `RULES_UPDATE`, not per event.
-- [ ] After 22:00, don't redeploy. A restart loses any night in progress.
+- [ ] Hosting paid or credited until **14 Dec, 22:00**, and OpenRouter topped up. Rules are only compiled on
+      `SESSION_START` / `RULES_UPDATE`, not per event. **Don't rotate the API key before 14 Dec, 22:00.**
+- [ ] Deploy from a **commit**, and note its hash for the form.
+- [ ] After 22:00 change **nothing**: no redeploys, no environment-variable edits, no restarts.
+      Changing the deployment sets the score to zero.
 
 ## Judgement calls already made (🟡)
 
@@ -151,10 +172,13 @@ Switch without code changes using the `DECISION_MODE` (`severity` / `first`), `R
 
 ## Before 22:00
 
-- [ ] Code pushed; repo shared with the organizers
+- [ ] Code committed and pushed; the deployed commit hash noted (and filled in the README)
 - [ ] Service deployed; `/health` OK; Night 0 replay 40/40 on the public URL
-- [ ] `compile_check.py` passing with the chosen model; key set on the host
+- [ ] `compile_check.py` passing; key set on the host; OpenRouter topped up
 - [ ] Spec decision (item 3) made and set
-- [ ] Form submitted: base URL, repo, video
+- [ ] README lists every AI tool the team used
+- [ ] Every member has read the code map and can explain the code
+- [ ] Form submitted (team leader): URL, repo, commit hash, video if asked
+- [ ] **After 22:00:** make the repo public or share it with the organisers; then change nothing until 14 Dec, 22:00
 
 More detail on the design is in `README.md`.

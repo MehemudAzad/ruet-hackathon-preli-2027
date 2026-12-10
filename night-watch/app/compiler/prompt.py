@@ -1,7 +1,4 @@
-"""System prompt for translating one spoken rule into the exact rule language.
-
-🔴 HUMAN: this prompt is the single biggest lever on the score (Facts & features 18 + Rule engine 14).
-Test it with many paraphrases (scripts/compile_check.py) and add any phrasing it gets wrong to EXAMPLES.
+"""
 """
 
 SYSTEM_PROMPT = r"""

@@ -19,6 +19,28 @@ decision for each one. It runs the bank's fraud rules, which arrive as spoken En
 | English → rule compiler (LLM + fixed-word outcome parser + lint + cache) | done: 20/20 corpus via OpenRouter `deepseek/deepseek-v4.1-flash-1017`; Night 0 compiled live: 40/40 |
 | Night 0 replay | 40/40 checks, also with 25 nights running at once |
 
+## Tech stack, AI tools and credits
+
+*(Required by the rulebook, §3.1 and §4.1.)*
+
+* **Language and runtime:** Python 3.12, one asyncio process; all state in memory (no database).
+* **Libraries (open source):**
+  * [Starlette](https://www.starlette.io/) (BSD-3): HTTP framework.
+  * [uvicorn](https://www.uvicorn.org/) (BSD-3): server.
+  * [httpx](https://www.python-httpx.org/) (BSD-3): calls to the LLM API.
+  * [pytest](https://pytest.org/) (MIT): tests.
+* **AI in the running service:** translating each English rule text into an exact rule uses
+  **DeepSeek V4.1 Flash** (`deepseek/deepseek-v4.1-flash-1017`) through **OpenRouter**, an OpenAI-compatible chat
+  API. The LLM translates the *condition* only. Code reads the outcome words, checks the LLM's output, and
+  does everything else: ordering, balances, features, decisions.
+* **AI coding assistant:** **Claude Code** (Anthropic), used to write code, tests and documentation.
+  *Team: add any other assistants you used.*
+* **Contest material:** the worked examples in `app/compiler/prompt.py` and the translations in
+  `rule_cache.seed.json` are the practice-night (Night 0) rules and the compiled forms given in the organisers'
+  *Night Watch Rule Language* document §1.7. Hidden nights use other rule texts, so these only serve as examples
+  and test fixtures.
+* **Deployed commit:** `<fill in the commit hash of the deployed version>`
+
 ## Run locally
 
 ```bash
@@ -67,9 +89,9 @@ rule_cache.seed.json verified translations (exact text -> rule), loaded at start
 
 ## 🔴 Needs a human (in priority order)
 
-1. **API key and model.** Set `OPENAI_API_KEY` (and optionally `OPENAI_MODEL`; the default is `gpt-4.1`) on
-   the host. Then run `scripts/compile_check.py --repeat 3`. Each rule must compile in about 1–3 s;
-   check the times it prints. Credits must last until **12 Dec, 10 PM**.
+1. **API credit.** Settings: OpenRouter + `deepseek/deepseek-v4.1-flash-1017`. Translations: 20/20 correct.
+   **Top up the OpenRouter balance** (about $0.15 left; a low balance causes `402` errors). The key and its
+   credit must keep working until **14 Dec, 10 PM**, so don't rotate the key before then.
 2. **Prompt and corpus review.** `tests/rule_corpus.py` holds 20 rule texts with my expected translations.
    Check them against the Rule Language PDF, then **add paraphrases** (outcome first/last, two sentences,
    nested "either/or", lists, "is none of", undefined windows). Fix failures in `app/compiler/prompt.py`
@@ -83,12 +105,17 @@ rule_cache.seed.json verified translations (exact text -> rule), loaded at start
    * a public HTTPS URL;
    * **one** instance and **one** worker (state is in memory);
    * **never sleeps** (a free tier that spins down after inactivity will time out mid-evaluation);
-   * up for 48 h.
+   * up and **unchanged until 14 Dec, 10 PM** (rulebook §3.1: any change after the deadline sets the score to zero).
+   * not a localhost link or an expiring tunnel.
 
    The Dockerfile works on Render (paid Starter), Railway, Fly.io (`min_machines_running = 1`), or a small VPS.
    After deploying, run `replay_night.py` against the public URL.
-5. **Submission** before 10:00 PM: base URL, GitHub repo (public or shared with the organizers), explanation video.
-   Read the *Participant Guidelines* PDF (not in this folder) for rules on AI APIs and repo access.
+5. **Submission** before 10:00 PM, by the team leader:
+   * the public HTTPS base URL;
+   * the GitHub repo link and the **commit hash of the deployed version**;
+   * the explanation video, if the form asks for it.
+
+   Keep the repo private until 22:00, then make it public or share it with the organisers.
 
 ## 🟡 Judgement calls already made (review if time allows)
 
