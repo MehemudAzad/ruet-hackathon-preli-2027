@@ -48,6 +48,57 @@ class CompileError(Exception):
     pass
 
 
+# --- guards on the rule-based compiler: refuse (-> LLM) instead of a silent misparse ---------------------------
+# Negations the rule-based compiler handles. Any OTHER "not / n't / never / no ..." outside quotes is refused,
+# because the parser would drop it and flip the rule ("the transfer was not sent by RTGS" -> rail eq RTGS).
+_NEG_WORD = re.compile(r"\b(?:not|never|no|nor|neither|without)\b|n't\b")
+_NEG_HANDLED = re.compile(
+    r"\bit(?: is|'s) not the case that\b"
+    r"|\b(?:is not equal to|is not equals?|does not equal|doesn't equal)\b"
+    r"|\b(?:no|not) (?:more|less|fewer) than\b"
+    r"|\b(?:not counting|not counted|not included|not including|does not count|doesn't count|did not count|"
+    r"is not counted|isn't counted|without counting)\b"
+    r"|\bwhich is never true\b"
+    r"|\b(?:has |had |have )?never (?:been )?paid\b|\bnot paid (?:\w+ )?before\b"
+    r"|\b(?:do not|don't) (?:check|look at|evaluate|run|apply|consider|go on|continue)\b"
+    r"|\bwith(?:out)? (?:a |any |no )?(?:fraud )?reason\b"
+    r"|\bnot (?:made |done )?(?:in|from|at) (?:\S+ ){0,3}home\b"
+)
+_QUOTED = re.compile(r'"[^"]*"|“[^”]*”')
+_AGE_BANDS = (("18-25", 18, 25), ("26-35", 26, 35), ("36-45", 36, 45), ("46-59", 46, 59), ("60+", 60, 10**9))
+_CMP = {"gt": lambda a, b: a > b, "gte": lambda a, b: a >= b, "lt": lambda a, b: a < b, "lte": lambda a, b: a <= b}
+
+
+def _guard_negation(text: str) -> None:
+    t = _QUOTED.sub(" ", text).lower().replace("’", "'")
+    left = _NEG_WORD.search(_NEG_HANDLED.sub(" ", t))
+    if left:
+        raise CompileError(f"negation the rule-based compiler does not handle: {t[max(0, left.start() - 40):left.end() + 20]!r}")
+
+
+def _guard_age_band(text: str, node):
+    """age_band holds strings ("18-25" ... "60+"): a number compared to it never matches. Map "aged at least 60",
+    "aged 25 or less" to the band(s); refuse when the number does not fall on a band boundary."""
+    if isinstance(node, list):
+        return [_guard_age_band(text, n) for n in node]
+    if not isinstance(node, dict):
+        return node
+    if "fact" not in node:
+        return {k: _guard_age_band(text, v) for k, v in node.items()}
+    v, op = node.get("value"), node.get("op")
+    if node["fact"] != "event.customer.age_band" or isinstance(v, bool) or not isinstance(v, (int, float)):
+        return node
+    if op in _CMP:
+        keep = [b for b, lo, hi in _AGE_BANDS if _CMP[op](lo, v) and _CMP[op](hi, v)]
+        drop = [b for b, lo, hi in _AGE_BANDS if not _CMP[op](lo, v) and not _CMP[op](hi, v)]
+        if keep and len(keep) + len(drop) == len(_AGE_BANDS):
+            return {"fact": node["fact"], "op": "eq", "value": keep[0]} if len(keep) == 1 else \
+                {"fact": node["fact"], "op": "in", "value": keep}
+    elif op in ("eq", "neq") and re.search(r"\bthe number\b", text, re.I):
+        return node  # typed value, said as such (§1.7 Types): keep it
+    raise CompileError(f"age band compared with the number {v!r} ({op})")
+
+
 # --- exact-meaning aliases: names an LLM may produce for a feature that exists under another keyword ---------
 ALIASES = {
     "f.failed_logins_25m": "f.failed_25m",
@@ -289,7 +340,8 @@ class RuleCompiler:
         if text in self.inflight:
             return await asyncio.shield(self.inflight[text])
         try:  # deterministic compiler first: no network, same answer every time
-            rule = self._finalize(text, {"when": compile_when(text)})
+            _guard_negation(text)
+            rule = self._finalize(text, {"when": _guard_age_band(text, compile_when(text))})
             lost = [p for p in lint(text, rule["when"]) if "not a keyword" not in p]
             if lost:  # a value of the text is missing from the rule: certainly a misparse, don't run it
                 raise CompileError("; ".join(lost))

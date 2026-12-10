@@ -50,7 +50,7 @@ async def decide(request: Request) -> JSONResponse:
     raw = await request.body()
     try:
         ev = json.loads(raw, parse_constant=_reject_constant)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):  # RecursionError: absurdly deep nesting
         return _err(400, "MALFORMED_JSON")
     if not isinstance(ev, dict):
         return _err(400, "MALFORMED_JSON")
