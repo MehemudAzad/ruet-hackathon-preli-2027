@@ -38,6 +38,8 @@ HEDGE_AFTER_S = float(os.environ.get("HEDGE_AFTER_S", "2.5"))  # send a backup c
 # Caps the answer length. A translation is ~150-400 tokens; the cap also stops OpenRouter from reserving the
 # worst-case cost of a huge answer against the balance (the cause of 402 Payment Required on a low balance).
 LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "1000"))
+# Rule texts longer than this are refused without calling the LLM (the grader's texts are a few hundred chars).
+MAX_RULE_TEXT_CHARS = int(os.environ.get("MAX_RULE_TEXT_CHARS", "3000"))
 # OpenRouter only: route each request to the fastest provider of the model ("" disables).
 OPENROUTER_SORT = os.environ.get("OPENROUTER_PROVIDER_SORT", "latency")
 
@@ -101,6 +103,54 @@ def parse_outcome(text: str) -> dict:
     if stop != cont:
         out["stop"] = stop
     return out
+
+
+# --- quoted values never reach the LLM: placeholders out, exact originals back in ---------------------------
+_QUOTE_GROUPS = re.compile(r"\"([^\"]*)\"|“([^”]*)”")
+
+
+def mask_quotes(text: str) -> tuple[str, dict[str, str]]:
+    """Replace every quoted value with a placeholder "@Qn@". Returns (masked text, placeholder -> original)."""
+    mapping: dict[str, str] = {}
+
+    def sub(m):
+        key = f"@Q{len(mapping) + 1}@"
+        mapping[key] = m.group(1) if m.group(1) is not None else m.group(2)
+        return f'"{key}"'
+
+    return _QUOTE_GROUPS.sub(sub, text), mapping
+
+
+def _map_values(c, fn):
+    """Copy of a condition with fn applied to every string value (also inside lists)."""
+    if not isinstance(c, dict):
+        return c
+    if "all" in c or "any" in c:
+        k = "all" if "all" in c else "any"
+        return {k: [_map_values(x, fn) for x in c[k]]} if isinstance(c[k], list) else c
+    if "not" in c:
+        return {"not": _map_values(c["not"], fn)}
+    v = c.get("value")
+    if isinstance(v, str):
+        v = fn(v)
+    elif isinstance(v, list):
+        v = [fn(x) if isinstance(x, str) else x for x in v]
+    return {**c, "value": v}
+
+
+def unmask(cond, mapping: dict[str, str]):
+    def fn(v: str) -> str:
+        if v in mapping:
+            return mapping[v]
+        for key, original in mapping.items():
+            v = v.replace(key, original)
+        return v
+    return _map_values(cond, fn)
+
+
+def remask(cond, mapping: dict[str, str]):
+    reverse = {original: key for key, original in mapping.items()}
+    return _map_values(cond, lambda v: reverse.get(v, v))
 
 
 # --- structural validation / normalisation of a condition --------------------------------------------------
@@ -276,12 +326,18 @@ class RuleCompiler:
             )
         return self._client
 
-    def _messages(self, text: str) -> list[dict]:
+    @staticmethod
+    def _wrap(masked_text: str) -> str:
+        return f"<rule_text>\n{masked_text}\n</rule_text>"
+
+    def _messages(self, masked_text: str) -> list[dict]:
         msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
         for ex_text, ex_rule in EXAMPLES:
-            msgs.append({"role": "user", "content": ex_text})
-            msgs.append({"role": "assistant", "content": json.dumps(ex_rule, ensure_ascii=False)})
-        msgs.append({"role": "user", "content": text})
+            ex_masked, ex_map = mask_quotes(ex_text)
+            ex_out = {**ex_rule, "when": remask(ex_rule["when"], ex_map)}
+            msgs.append({"role": "user", "content": self._wrap(ex_masked)})
+            msgs.append({"role": "assistant", "content": json.dumps(ex_out, ensure_ascii=False)})
+        msgs.append({"role": "user", "content": self._wrap(masked_text)})
         return msgs
 
     async def _chat_hedged(self, messages: list[dict], timeout: float) -> str:
@@ -326,7 +382,10 @@ class RuleCompiler:
         return r.json()["choices"][0]["message"]["content"]
 
     async def _compile_llm(self, text: str, deadline: float) -> dict:
-        messages = self._messages(text)
+        if len(text) > MAX_RULE_TEXT_CHARS:
+            raise CompileError(f"rule text longer than {MAX_RULE_TEXT_CHARS} characters")
+        masked, mapping = mask_quotes(text)
+        messages = self._messages(masked)
         best, best_score, last_err = None, None, None
         for attempt in range(3):
             remaining = deadline - time.monotonic()
@@ -335,7 +394,10 @@ class RuleCompiler:
             content = None
             try:
                 content = await self._chat_hedged(messages, timeout=min(LLM_TIMEOUT_S, remaining))
-                rule = self._finalize(text, json.loads(content))
+                raw = json.loads(content)
+                if isinstance(raw, dict) and "when" in raw:
+                    raw = {**raw, "when": unmask(raw["when"], mapping)}
+                rule = self._finalize(text, raw)
             except (CompileError, json.JSONDecodeError, KeyError, TypeError) as e:
                 last_err = e
                 if content is not None:

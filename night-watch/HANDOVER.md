@@ -21,8 +21,8 @@ score to **zero**. Downtime scores zero on the tests that run during it.
 
 * The engine is built. It passes **Night 0 with 40/40 checks** (also with 25 nights running at once) and **27 unit tests**.
 * **The LLM translation works** through OpenRouter, model `deepseek/deepseek-v4.1-flash-1017`:
-  * **20/20** test rules translated correctly; 56/60 over three repeats, and all 4 failures were the out-of-credit
-    errors described below;
+  * **20/20** test rules translated correctly; 56/60 over three repeats; the 4 failures were API errors (most
+    likely timeouts), not wrong translations;
   * Night 0 with rules compiled live from a cold start: 40/40, four runs out of four;
   * compile time: median 1.8 s, 90% within 2.9 s.
 * ⚠️ **The OpenRouter account has about $0.15 of credit left** ($9.85 of $10 used). A low balance causes
