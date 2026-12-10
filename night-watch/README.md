@@ -59,7 +59,7 @@ Deploy with the `Dockerfile` or `Procfile`: **one** instance, **one** worker (al
 ## Test
 
 ```bash
-.venv/bin/python -m pytest -q tests stress/test_engine_stress.py stress/test_parser_guards.py   # 414 tests
+.venv/bin/python -m pytest -q tests stress/test_engine_stress.py stress/test_parser_guards.py   # 416 tests
 python3 -I scripts/replay_night.py ../problems/Night_Watch_Night_0.json --url http://127.0.0.1:8000 -v
 .venv/bin/python stress/robustness.py --url http://127.0.0.1:8000      # black-box attack on a running server
 .venv/bin/python stress/paraphrase_fuzz.py                             # parser: meaning-preserving rewordings
@@ -92,8 +92,13 @@ rule_cache.seed.json verified translations (exact text -> rule), loaded at start
   for its rules. A late copy of a given-up seq gets `409 STALE_SEQ`.
 * **Rules compile in the background.** `SESSION_START` and `RULES_UPDATE` are answered with ACK immediately,
   and compiling starts the moment the event arrives. Only a money event that reaches the rule engine waits for
-  the compile, at most 6 s from its own arrival (measured: 6.0 s even with the LLM unreachable, under the 8 s
-  limit). Rules compile in parallel, and results are cached by exact text.
+  the compile, at most 4 s from its own arrival (`RULE_WAIT_S`). After that it is decided with the parser's
+  rules alone, and a rule still at the LLM takes effect from the next event once its answer arrives. Measured:
+  4.0 s with the LLM unreachable, under the 8 s limit. Rules compile in parallel, and results are cached by
+  exact text.
+* **The parser never waits for a dead LLM.** After 3 LLM failures or timeouts in a row the LLM is skipped for
+  30 s, then tried again (`LLM_BREAKER_FAILS`, `LLM_BREAKER_PAUSE_S`). While it is skipped, a text the parser
+  refuses gets the fallback at once, so later nights answer instantly instead of waiting 4 s each.
 * **English → rule.** Order for each text: exact-text cache, then the rule-based parser, then the LLM (only if
   `OPENAI_API_KEY` is set), then the never-match fallback.
   * The outcome (decision, reason, freeze, stop) comes from the fixed outcome words (`parse_outcome`).

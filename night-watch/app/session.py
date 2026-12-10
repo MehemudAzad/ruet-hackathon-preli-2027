@@ -21,9 +21,11 @@ ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "action
 
 # Time budgets (seconds). The grader's per-request limit is 8 s.
 COMPILE_BUDGET_S = float(os.environ.get("COMPILE_BUDGET_S", "7.0"))  # from the ruleset event's arrival
-# A money event waits for its ruleset's compile at most this long (from its own arrival), then uses what is ready
-# (rules not ready yet keep their previous translation). 6 s leaves room under the grader's 8 s for network time.
-RULE_WAIT_S = float(os.environ.get("RULE_WAIT_S", "6.0"))
+# A money event waits for its ruleset's compile at most this long (from its own arrival), then uses what is ready:
+# every rule the parser compiled, and for a rule still waiting on a slow LLM its previous translation or "never
+# matches" (= the parser alone). The LLM answer, when it comes, is used from the next event on. 4 s covers ~90% of
+# LLM answers and leaves 4 s of the grader's 8 s for network time.
+RULE_WAIT_S = float(os.environ.get("RULE_WAIT_S", "4.0"))
 LATE_RETRIES = int(os.environ.get("LATE_RETRIES", "8"))  # background retries for a rule that missed its deadline
 
 

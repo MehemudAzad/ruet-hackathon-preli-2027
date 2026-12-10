@@ -35,6 +35,10 @@ OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1")
 LLM_TIMEOUT_S = float(os.environ.get("LLM_TIMEOUT_S", "6.0"))
 HEDGE_AFTER_S = float(os.environ.get("HEDGE_AFTER_S", "2.5"))  # send a backup copy of a slow LLM request
+# Circuit breaker: after this many LLM failures in a row (timeouts, no credit, outage), skip the LLM for a while and
+# answer with the rule-based parser alone, so a dead API never makes a night wait.
+LLM_BREAKER_FAILS = int(os.environ.get("LLM_BREAKER_FAILS", "3"))
+LLM_BREAKER_PAUSE_S = float(os.environ.get("LLM_BREAKER_PAUSE_S", "30"))
 # Caps the answer length. A translation is ~150-400 tokens; the cap also stops OpenRouter from reserving the
 # worst-case cost of a huge answer against the balance (the cause of 402 Payment Required on a low balance).
 LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "1000"))
@@ -345,6 +349,8 @@ class RuleCompiler:
         self.inflight: dict[str, asyncio.Future] = {}
         self.use_llm = bool(os.environ.get("OPENAI_API_KEY")) if use_llm is None else use_llm
         self._client: httpx.AsyncClient | None = None
+        self.llm_fail_streak = 0
+        self.llm_paused_until = 0.0
         self._load(SEED_PATH)
         self._load(RUNTIME_CACHE_PATH)
 
@@ -414,15 +420,23 @@ class RuleCompiler:
             log.warning("rule-based compile failed for %r: %s", text[:100], e)
         if not self.use_llm:
             raise CompileError("rule-based compile failed and no LLM configured")
+        if time.monotonic() < self.llm_paused_until:
+            raise CompileError("LLM paused after repeated failures: rule-based parser alone")
         fut = asyncio.get_running_loop().create_future()
         self.inflight[text] = fut
         try:
             rule = await self._compile_llm(text, deadline)
+            self.llm_fail_streak = 0
             self.cache[text] = rule
             self._persist(text, rule)
             fut.set_result(rule)
             return rule
         except Exception as e:
+            self.llm_fail_streak += 1
+            if self.llm_fail_streak >= LLM_BREAKER_FAILS:
+                self.llm_paused_until = time.monotonic() + LLM_BREAKER_PAUSE_S
+                log.error("LLM failed %d times in a row; parser alone for %.0f s", self.llm_fail_streak,
+                          LLM_BREAKER_PAUSE_S)
             fut.set_exception(e)
             fut.exception()  # mark retrieved
             raise
